@@ -4,7 +4,7 @@ import { link, lstat, mkdir, open, unlink } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { CameraBusy, CameraProtocolError, type CameraAdapter, type Identity, type Media } from './camera.js';
+import { CameraBusy, CameraProtocolError, type CameraAdapter, type CardInventory, type Identity, type Media } from './camera.js';
 import type { CameraConfig, EventKind, Settings } from './config.js';
 import { ImportPaths, safeName } from './paths.js';
 import type { Database } from './store.js';
@@ -20,8 +20,15 @@ interface CameraState {
   status: string; lastConnection?: number; lastSync?: number; identity?: Identity;
   manifest?: string;
   estimate?: { files: number; bytes: number; unknown: number };
-  error?: string; next: number; failures: number; scanning?: boolean;
+  error?: string; next: number; failures: number; scanning?: boolean; scanRequested?: boolean;
+  checkAfterTransfer?: boolean; offlineSince?: number;
 }
+interface Inventory {
+  files: Map<string,Media>; cards?: CardInventory[]; checkedAt: number; fullAt: number;
+}
+const reconnectRescan = 5 * 60_000;
+const filenameRescan = 5 * 60_000;
+const metadataRescan = 60 * 60_000;
 class IntegrityError extends Error {}
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 const exists = async (path: string) => lstat(path).catch(error => {
@@ -37,6 +44,10 @@ function validMedia(media: Media) {
     (media.sha256===undefined || (typeof media.sha256==='string' && /^[0-9a-f]{64}$/i.test(media.sha256)));
 }
 const hashString = (value: string) => createHash('sha256').update(value).digest('hex');
+const queuedFromManifest = `FROM transfers WHERE camera=? AND status='queued' AND EXISTS (
+  SELECT 1 FROM sightings WHERE sightings.camera=transfers.camera AND sightings.manifest=?
+  AND sightings.fingerprint=CASE WHEN transfers.fingerprint LIKE 'manual:%' THEN json_extract(transfers.media,'$.originalFingerprint') ELSE transfers.fingerprint END
+)`;
 
 export class Engine {
   readonly states = new Map<string, CameraState>();
@@ -46,6 +57,7 @@ export class Engine {
   private timer?: NodeJS.Timeout;
   private publication = Promise.resolve();
   private readonly alerts = new Map<string, number>();
+  private readonly inventories = new Map<string,Inventory>();
   constructor(readonly db: Database, readonly paths: ImportPaths,
     readonly config: () => {settings: Settings; cameras: CameraConfig[]},
     readonly adapter: (camera: CameraConfig) => CameraAdapter,
@@ -98,7 +110,9 @@ export class Engine {
     await Promise.allSettled([...this.tasks]);
   }
   wake(id?: string) {
-    for (const [key, state] of this.states) if (!id || id === key) state.next = 0;
+    for (const [key, state] of this.states) {
+      if (!id || id === key) state.scanRequested = true;
+    }
     this.tick();
   }
   track(action: Promise<void>) {
@@ -115,6 +129,7 @@ export class Engine {
     for (const id of this.states.keys()) {
       if (ids.has(id)) continue;
       this.states.delete(id);
+      this.inventories.delete(id);
       this.db.prepare('DELETE FROM sightings WHERE camera=?').run(id);
     }
     for (const key of this.alerts.keys()) if (!key.startsWith(':') && !ids.has(key.split(':')[0])) this.alerts.delete(key);
@@ -127,21 +142,31 @@ export class Engine {
         this.states.set(camera.id,state);
       }
       const current = [...this.active.values()].filter(a => a.camera === camera.id);
-      if (!current.length && !state.scanning && state.next <= now) {
-        state.scanning = true;
-        this.track(this.scan(camera, settings, state).finally(() => { state.scanning = false; }));
-      }
       if (current.some(active => now - active.started > 30 * 60000 && !active.bytes)) {
         this.emit('stalled', camera.id, 'A transfer has made no progress', 3600000);
       }
-      if (state.status !== 'connected' || state.scanning) continue;
+      if (state.scanning) continue;
+      const scanDue = !current.length && (state.scanRequested ||
+        (state.status === 'connected' && state.checkAfterTransfer) || state.next <= now);
+      const slots = Math.min(settings.concurrency - this.active.size, this.cameraTransferLimit(camera) - current.length);
+      const canTransfer = state.status === 'connected' && !state.scanRequested;
+      // A due poll can wait for ready work even when another camera holds all transfer slots.
+      const limit = scanDue ? Math.max(1, slots) : slots;
+      const rows = canTransfer && limit > 0 ? this.db.prepare(`SELECT * ${queuedFromManifest} AND retry<=? ORDER BY created LIMIT ?`)
+        .all(camera.id, state.manifest ?? '', now, limit) as Transfer[] : [];
+      const waitingForRetry = scanDue && !rows.length && canTransfer && state.checkAfterTransfer &&
+        this.db.prepare(`SELECT 1 ${queuedFromManifest} LIMIT 1`).get(camera.id,state.manifest ?? '');
+      if (scanDue && !rows.length && !waitingForRetry) {
+        const requested = state.scanRequested === true;
+        state.scanRequested = false;
+        state.scanning = true;
+        this.track(this.scan(camera, settings, state, requested).finally(() => { state.scanning = false; }));
+        continue;
+      }
+      if (!canTransfer) continue;
       try { this.updateBatch(camera,settings,state,now); }
       catch { this.emit('applicationError',camera.id,'Could not persist batch status',60000); }
-      const slots = Math.min(settings.concurrency - this.active.size, this.cameraTransferLimit(camera) - current.length);
-      if (slots < 1) continue;
-      const rows = this.db.prepare("SELECT * FROM transfers WHERE camera=? AND status='queued' AND retry<=? AND EXISTS (SELECT 1 FROM sightings WHERE sightings.camera=transfers.camera AND sightings.fingerprint=CASE WHEN transfers.fingerprint LIKE 'manual:%' THEN json_extract(transfers.media,'$.originalFingerprint') ELSE transfers.fingerprint END AND sightings.manifest=?) ORDER BY created LIMIT ?")
-        .all(camera.id, now, state.manifest ?? '', slots) as Transfer[];
-      for (const row of rows) this.track(this.transfer(row, camera, settings));
+      if (slots > 0) for (const row of rows) this.track(this.transfer(row, camera, settings));
     }
   }
   private updateBatch(camera: CameraConfig, settings: Settings, state: CameraState, now: number) {
@@ -174,18 +199,55 @@ export class Engine {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     state.lastSync=now;
   }
-  async scan(camera: CameraConfig, settings: Settings, state: CameraState) {
+  private confirmConnection(camera: CameraConfig, settings: Settings, state: CameraState, identity: Identity) {
+    if (state.status !== 'connected') this.emit('connected', camera.id, camera.name + ' connected');
+    const now = Date.now();
+    Object.assign(state, {status:'connected',identity,lastConnection:now,offlineSince:undefined,failures:0,error:undefined,
+      next:now+jitter((camera.poll ?? settings.poll)*1000)});
+    if (identity.battery !== undefined && identity.battery <= settings.batteryThreshold) this.emit('lowBattery', camera.id, camera.name + ' battery is low', 3600000);
+    if (identity.free !== undefined && identity.free < settings.cameraMinimumBytes) this.emit('cameraSpace', camera.id, camera.name + ' storage is low', 3600000);
+  }
+  async scan(camera: CameraConfig, settings: Settings, state: CameraState, requested = false) {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30 * 60000)]);
+    const afterTransfer = state.checkAfterTransfer;
+    state.checkAfterTransfer = false;
     try {
       const adapter = this.adapter(camera);
       const identity = await adapter.identify(AbortSignal.any([signal, AbortSignal.timeout(15000)]));
       if (typeof identity.model !== 'string' || !identity.model || identity.model.length>128) throw new CameraProtocolError('Invalid camera identity');
       if (identity.serial !== camera.serial) throw new CameraProtocolError('Camera serial does not match configured identity');
+      const previous = this.inventories.get(camera.id);
+      const previousCards = previous?.cards;
+      const cards = await adapter.cardInventory?.(AbortSignal.any([signal, AbortSignal.timeout(15000)]));
+      const now = Date.now();
+      const sameSlots = cards !== undefined && previousCards !== undefined && cards.length === previousCards.length &&
+        cards.every((card,index) => card.slot === previousCards[index].slot && card.capacity === previousCards[index].capacity);
+      const offlineSince = state.offlineSince;
+      const offline = offlineSince !== undefined;
+      const full = requested || !previous || now - previous.fullAt >= metadataRescan ||
+        (offline && (!sameSlots || now - offlineSince >= reconnectRescan)) ||
+        (cards !== undefined && previousCards !== undefined && !sameSlots);
+      if (!full && previous && (offline || (!afterTransfer && sameSlots && now - previous.checkedAt < filenameRescan &&
+          cards.every((card,index) => card.count === previousCards[index].count)))) {
+        identity.battery ??= state.identity?.battery;
+        this.confirmConnection(camera,settings,state,identity);
+        // Let the last complete inventory drive queued work before checking what changed.
+        if (offline) {
+          state.checkAfterTransfer = afterTransfer;
+          state.next = 0;
+        }
+        return;
+      }
       const manifest = randomUUID();
       const estimate = {files:0,bytes:0,unknown:0};
-      for await (const media of adapter.list(signal)) {
+      const files = adapter.listIncrementally ? new Map<string,Media>() : undefined;
+      const listing = !full && previous && adapter.listIncrementally ? adapter.listIncrementally(signal,previous.files) : adapter.list(signal);
+      // A partial listing can overwrite sightings. Use it only after a complete reconciliation.
+      this.inventories.delete(camera.id);
+      for await (const media of listing) {
         signal.throwIfAborted();
         if (!validMedia(media)) throw new CameraProtocolError('Invalid camera media metadata');
+        files?.set(media.path,media);
         const kind = extname(media.name).slice(1).toLowerCase();
         if (!(camera.media ?? settings.media).some(type => type === kind)) continue;
         if (camera.mode === 'new' && !(Date.parse(media.captured ?? media.modified ?? '') >= camera.created)) continue;
@@ -207,13 +269,16 @@ export class Engine {
       this.db.prepare(`UPDATE transfers SET status='missing' WHERE camera=? AND status='queued' AND NOT EXISTS (
         SELECT 1 FROM sightings WHERE sightings.camera=transfers.camera AND sightings.fingerprint=CASE WHEN transfers.fingerprint LIKE 'manual:%' THEN json_extract(transfers.media,'$.originalFingerprint') ELSE transfers.fingerprint END
       )`).run(camera.id);
-      if (state.status !== 'connected') this.emit('connected', camera.id, camera.name + ' connected');
-      Object.assign(state, {status:'connected',manifest,identity,lastConnection:Date.now(),failures:0,error:undefined,next:Date.now()+jitter((camera.poll ?? settings.poll)*1000)});
+      if (files && this.states.get(camera.id) === state) {
+        const checkedAt = Date.now();
+        this.inventories.set(camera.id,{files,cards,checkedAt,fullAt:!full && previous ? previous.fullAt : checkedAt});
+      }
+      state.manifest = manifest;
+      this.confirmConnection(camera,settings,state,identity);
       if (estimate.files || !state.estimate) state.estimate = estimate;
-      if (identity.battery !== undefined && identity.battery <= settings.batteryThreshold) this.emit('lowBattery', camera.id, camera.name + ' battery is low', 3600000);
-      if (identity.free !== undefined && identity.free < settings.cameraMinimumBytes) this.emit('cameraSpace', camera.id, camera.name + ' storage is low', 3600000);
     } catch (error) {
       if (this.shutdown.signal.aborted) return;
+      state.checkAfterTransfer = afterTransfer;
       if (error instanceof CameraBusy) {
         Object.assign(state,{status:'busy',error:undefined,next:Date.now()+jitter((camera.poll??settings.poll)*1000)});
         return;
@@ -223,6 +288,8 @@ export class Engine {
       if (protocol) this.emit('cameraError', camera.id, error.message, 3600000);
       state.error = protocol ? error.message : undefined;
       state.status = protocol ? 'error' : 'disconnected';
+      state.offlineSince ??= Date.now();
+      if (protocol) this.inventories.delete(camera.id);
       state.failures++;
       state.next = Date.now() + jitter(Math.min(900000, (camera.poll ?? settings.poll)*1000 * 2 ** Math.min(state.failures-1, 10)));
     }
@@ -288,6 +355,8 @@ export class Engine {
         await unlink(partial);
         this.db.prepare("UPDATE transfers SET status='duplicate',hash=?,verification=?,size=?,duration=?,completed=?,destination=?,partial=NULL WHERE id=?")
           .run(digest,verification,progress.bytes,Date.now()-started,Date.now(),existing.destination,row.id);
+        const state = this.states.get(camera.id);
+        if (state && this.inventories.has(camera.id)) state.checkAfterTransfer = true;
         return;
       }
       destinationError = true;
@@ -313,6 +382,8 @@ export class Engine {
         this.db.prepare("UPDATE transfers SET status='cleanup',completed=? WHERE id=?").run(Date.now(),row.id);
         await unlink(partial);
         this.db.prepare("UPDATE transfers SET status='done',partial=NULL WHERE id=?").run(row.id);
+        const state = this.states.get(camera.id);
+        if (state && this.inventories.has(camera.id)) state.checkAfterTransfer = true;
         this.preview({...row,destination:target},adapter,media,camera.serial);
         break;
       }
@@ -343,6 +414,8 @@ export class Engine {
         if (state) {
           state.status=error instanceof CameraProtocolError?'error':'disconnected';
           state.error=error instanceof CameraProtocolError?error.message:undefined;
+          state.offlineSince ??= Date.now();
+          if (error instanceof CameraProtocolError) this.inventories.delete(camera.id);
           state.next=Date.now()+5000;
         }
         this.emit(error instanceof CameraProtocolError?'cameraError':'interrupted',camera.id,message,60000);

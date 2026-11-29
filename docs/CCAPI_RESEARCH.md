@@ -16,6 +16,23 @@ Section 3.2 and the common 401 description specify Digest authentication. The ap
 
 Canon documents UPnP discovery, event monitoring and polling, and byte-range downloads. Canon Photo Sync uses an explicit camera address, periodic enumeration, and whole-file streaming. A busy camera is retried, and the built-in adapter permits one simultaneous transfer per camera. The app sends only GET requests; its adapter exposes no capture or camera settings operations. When an optional custom `ccapiModule` is configured in the bootstrap, that trusted module still takes precedence.
 
+## Detection without a full metadata scan
+
+The Canon Camera Control API Reference v1.4.0 Rev. 1.6 lists these GETs for the EOS R6 Mark II in section 6.3.17.
+
+| GET | What it can tell us |
+| --- | --- |
+| `/ccapi/ver110/devicestatus/storage` | Section 4.4.1 documents `contentsnumber` for each mounted card in a single response. Compare counts by slot so one card's increase cannot cancel the other's decrease. |
+| `/ccapi/ver120/contents/{card}/{directory}?kind=number` | Section 4.7.3 documents the file count and page count for one directory. A count change is a reason to inspect that directory. |
+| `/ccapi/ver120/contents/{card}/{directory}?kind=list&page=N` | Section 4.7.3 documents up to 100 paths per page. Compare path sets before requesting per-file metadata. The response does not contain file sizes or timestamps. |
+| `/ccapi/ver110/event/polling?timeout=immediately` | Section 4.13.1 documents an immediate response with added, deleted, and updated paths, storage changes, and card-format events when present. Canon does not document a replay guarantee for time spent disconnected. |
+
+A count is a cheap change signal. Deleting one file and adding another, replacing a same-name file, or swapping in a card with the same count can preserve it. A path comparison can catch many of those changes without the per-file requests, and an update event can identify a changed file at an existing path. Test whether the physical camera reports counts promptly and emits useful events during and after an import before relying on either behavior.
+
+The built-in Canon adapter reconciles the card at first connection, after a disconnect it observed for at least five minutes, or when storage slots or reported capacities change. For a shorter disconnect with matching storage, it verifies the camera and resumes queued work using the last complete inventory. Each original still gets its own size and modification-time check before downloading.
+
+After the queue drains, compare file paths on each card and fetch metadata for paths absent from the last inventory. New files can start another download sequence. While idle, unchanged card counts allow skipping filename checks for up to five minutes. Recheck file metadata after an hour at the next opportunity or when the user requests a manual sync. That catches edits or replacements at a path that stayed the same between filename checks. These intervals do not interrupt ready downloads. Event polling remains a candidate for hardware testing.
+
 ## First connection
 
 ### Check whether you need activation

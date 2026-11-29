@@ -52,6 +52,94 @@ test('offline camera reconnects while another camera imports independently',asyn
   await x.drive(()=>x.rows().filter(row=>row.status==='done').length===2);
   assert.equal((await readdir(x.dest)).length,2);
 });
+test('a due routine scan waits for ready imports to finish',async t=>{
+  const x=await setup(t);
+  const a=new SimulatedCamera('a',[item(1),item(2,'slot1','IMG_0002.JPG')]);
+  const actions=[];
+  const list=a.list.bind(a);
+  const open=a.open.bind(a);
+  a.list=async function* (signal){actions.push('scan');yield* list(signal);};
+  a.open=(media,signal)=>{actions.push(`download ${media.key}`);return open(media,signal);};
+  x.attach('a',a);
+  x.cameras[0].concurrency=1;
+  x.engine.tick();
+  await until(()=>x.engine.states.get('a')?.status==='connected'&&!x.engine.states.get('a').scanning);
+
+  x.engine.states.get('a').next=0;
+  await x.drive(()=>actions.filter(action=>action==='scan').length===2);
+
+  assert.equal(actions[0],'scan');
+  assert.deepEqual(actions.slice(1,-1).sort(),['download 1','download 2']);
+  assert.equal(x.rows().filter(row=>row.status==='done').length,2);
+});
+test('a requested scan refreshes ready imports before the next download',async t=>{
+  const x=await setup(t);
+  const a=new SimulatedCamera('a',[item(1)]);
+  x.attach('a',a);
+  x.engine.tick();
+  await until(()=>x.engine.states.get('a')?.status==='connected'&&!x.engine.states.get('a').scanning);
+
+  a.media.splice(0,1,item(2,'slot1','IMG_0002.JPG'));
+  x.engine.wake('a');
+  await x.drive(()=>x.rows().some(row=>row.status==='done'));
+
+  assert.equal(x.rows().find(row=>row.name==='IMG_0001.JPG').status,'missing');
+  assert.deepEqual(await readdir(x.dest),['IMG_0002.JPG']);
+});
+function trackedInventory(media) {
+  const camera=new SimulatedCamera('a',media);
+  const actions=[];
+  const list=camera.list.bind(camera);
+  const open=camera.open.bind(camera);
+  camera.cardInventory=async()=>{actions.push('counts');return [{slot:'slot1',capacity:10000000,count:media.length}];};
+  camera.list=(signal)=>{actions.push('full');return list(signal);};
+  camera.listIncrementally=(signal)=>{actions.push('filenames');return list(signal);};
+  camera.open=(item,signal)=>{actions.push(`download ${item.key}`);return open(item,signal);};
+  return {camera,actions};
+}
+test('idle checks with unchanged card counts skip filenames within the reconciliation interval',async t=>{
+  const x=await setup(t);
+  const {camera,actions}=trackedInventory([]);
+  x.attach('a',camera);
+  await x.drive(()=>x.engine.states.get('a')?.status==='connected');
+  const state=x.engine.states.get('a');
+  state.next=0;
+  await x.drive(()=>actions.length===3&&!state.scanning);
+  assert.deepEqual(actions,['counts','full','counts']);
+});
+test('draining an import queue triggers a filename scan before the next poll',async t=>{
+  const x=await setup(t);
+  const {camera,actions}=trackedInventory([item(1),item(2,'slot1','IMG_0002.JPG'),item(4,'slot1','NOTE.TXT')]);
+  x.attach('a',camera);
+  x.cameras[0].concurrency=1;
+  x.engine.tick();
+  await until(()=>x.engine.states.get('a')?.status==='connected'&&!x.engine.states.get('a').scanning);
+  camera.media.splice(2,1,item(3,'slot1','IMG_0003.JPG'));
+  await x.drive(()=>x.rows().filter(row=>row.status==='done').length===3);
+  assert.deepEqual(actions.slice(0,2),['counts','full']);
+  assert.deepEqual(actions.slice(2,4).sort(),['download 1','download 2']);
+  assert.deepEqual(actions.slice(4,7),['counts','filenames','download 3']);
+});
+for (const {minutes,description} of [{minutes:1,description:'a brief disconnect uses the ready queue'},
+  {minutes:6,description:'a long disconnect reconciles the card first'}]) {
+  test(description,async t=>{
+    const x=await setup(t);
+    const {camera,actions}=trackedInventory([item(1)]);
+    x.attach('a',camera);
+    x.engine.tick();
+    await until(()=>x.engine.states.get('a')?.status==='connected'&&!x.engine.states.get('a').scanning);
+    camera.online=false;
+    await x.drive(()=>x.engine.states.get('a').status==='disconnected');
+    camera.online=true;
+    const state=x.engine.states.get('a');
+    state.offlineSince=Date.now()-minutes*60_000;
+    state.next=0;
+    x.db.exec('UPDATE transfers SET retry=0');
+    await x.drive(()=>x.rows().some(row=>row.status==='done'));
+    assert.deepEqual(actions.slice(0,minutes<5?4:5),minutes<5?
+      ['counts','full','counts','download 1']:['counts','full','counts','full','download 1']);
+  });
+}
 test('concurrent card duplicates collapse and changed metadata preserves counter resets',async t=>{
   const x=await setup(t);
   const a=new SimulatedCamera('a',[item(1),item(257,'slot2'),{...item(2,'slot1'),captured:'2025-01-02T00:00:00Z'}]);

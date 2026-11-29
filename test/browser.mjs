@@ -74,6 +74,22 @@ try {
   assert.equal(await page.locator('details[open]').getByLabel('Camera time zone (Canon)').inputValue(),'America/Los_Angeles');
   await page.getByRole('link',{name:'Dashboard',exact:true}).click();
   await page.getByText('Sample.JPG',{exact:true}).first().waitFor({timeout:15000});
+  const syncCamera=page.getByRole('button',{name:'Sync camera',exact:true});
+  await syncCamera.focus();
+  const statusRoute='**/api/status';
+  await page.route(statusRoute,async route=>{
+    const response=await route.fetch();
+    const status=await response.json();
+    status.active=[];
+    status.cameras[0].scanning=true;
+    status.cameraCounts.push({camera:status.cameras[0].id,status:'queued',count:7});
+    await route.fulfill({response,json:status});
+  });
+  await page.getByText('Scanning cards',{exact:true}).waitFor();
+  await page.getByText('Waiting for camera card scan to finish.',{exact:true}).waitFor();
+  await page.getByText('Queued 7 · Failed 0',{exact:true}).waitFor();
+  assert.equal(await syncCamera.evaluate(node=>node===document.activeElement),true);
+  await page.unroute(statusRoute);
   await page.getByRole('link',{name:'Activity',exact:true}).click();
   await page.getByText('Sample.JPG · done',{exact:true}).waitFor();
   await page.getByRole('link',{name:'Settings',exact:true}).click();
@@ -99,7 +115,7 @@ try {
   await page.getByRole('button',{name:'Sign out'}).click();
   await page.getByRole('link',{name:'Sign in',exact:true}).waitFor();
   assert.deepEqual(errors,[]);
-  console.log('Chromium mobile viewport smoke passed: signed OIDC, configuration, import, history, directory picker, theme, service worker, offline shell, logout.');
+  console.log('Chromium mobile viewport smoke passed: signed OIDC, configuration, import, scan status with focused controls, history, directory picker, theme, service worker, offline shell, logout.');
 } finally {
   await browser?.close();
   server.closeAllConnections();await new Promise(done=>server.close(done));
