@@ -20,6 +20,7 @@ const cardTwo=contents+'/card2';
 const directory=storage+'/100CANON';
 const file=directory+'/FRAME_1.CR3';
 const second=directory+'/FRAME_2.JPG';
+const replacement=directory+'/FRAME_4.JPG';
 const movie=cardTwo+'/101CANON/CLIP_1.MP4';
 const mirrorDirectory=cardTwo+'/100CANON';
 const mirrorFile=mirrorDirectory+'/FRAME_1.CR3';
@@ -41,7 +42,7 @@ function localTransport(origin,secret) {
 }
 async function fixture(t,config={}) {
   const requests=[];
-  const scenario={badPath:false,wrongSerial:false,busy:false,modified:date,wrongLength:false,model:'Canon EOS R6 Mark II',mirror:false,primaryMounted:true};
+  const scenario={badPath:false,wrongSerial:false,busy:false,modified:date,wrongLength:false,model:'Canon EOS R6 Mark II',mirror:false,primaryMounted:true,replace:false};
   const server=createServer((req,res)=>{
     requests.push([req.method,req.url]);
     const {pathname,searchParams}=new URL(req.url,'http://fixture.invalid');
@@ -55,14 +56,14 @@ async function fixture(t,config={}) {
     if(pathname===cardTwo) return sendJson(res,{path:scenario.mirror?[mirrorDirectory,cardTwo+'/101CANON']:[cardTwo+'/101CANON']});
     if(pathname===directory) {
       if(searchParams.get('kind')==='number') return sendJson(res,{pagenumber:2,contentsnumber:scenario.mirror?102:101});
-      const path=searchParams.get('page')==='1'?[file,...Array.from({length:99},(_,i)=>directory+'/note'+i+'.txt')]:scenario.mirror?[second,primaryMovie]:[second];
+      const path=searchParams.get('page')==='1'?[file,...Array.from({length:99},(_,i)=>directory+'/note'+i+'.txt')]:scenario.mirror?[second,primaryMovie]:[scenario.replace?replacement:second];
       return sendJson(res,{path});
     }
     if(pathname===mirrorDirectory || pathname===cardTwo+'/101CANON') {
       const path=pathname===mirrorDirectory?[mirrorFile,uniqueStill,secondaryMovie]:[movie];
       return sendJson(res,searchParams.get('kind')==='number'?{pagenumber:1,contentsnumber:path.length}:{path});
     }
-    if([file,second,movie,mirrorFile,uniqueStill,primaryMovie,secondaryMovie].includes(pathname)) {
+    if([file,second,replacement,movie,mirrorFile,uniqueStill,primaryMovie,secondaryMovie].includes(pathname)) {
       if(searchParams.get('kind')==='info') return sendJson(res,{filesize:bytes.length,lastmodifieddate:scenario.modified});
       if(searchParams.get('kind')==='thumbnail') {
         return res.writeHead(200,{'Content-Type':'image/jpeg'}).end(Buffer.from([255,216,255,217]));
@@ -72,7 +73,8 @@ async function fixture(t,config={}) {
         return res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':payload.length}).end(payload);
       }
     }
-    if(pathname==='/ccapi/ver110/devicestatus/storage') return sendJson(res,{storagelist:[{spacesize:700},{spacesize:1200}]});
+    if(pathname==='/ccapi/ver110/devicestatus/storage') return sendJson(res,{storagelist:[
+      {name:'card1',maxsize:1000,spacesize:700,contentsnumber:101},{name:'card2',maxsize:2000,spacesize:1200,contentsnumber:1}]});
     if(pathname==='/ccapi/ver110/devicestatus/batterylist') return sendJson(res,{batterylist:[{kind:'battery',level:'79'}]});
     res.writeHead(404).end();
   });
@@ -81,9 +83,9 @@ async function fixture(t,config={}) {
   const transport=localTransport(origin);
   return {adapter:new CanonR6MarkII({serial,...config},transport),requests,scenario,transport};
 }
-async function gather(adapter) {
+async function gather(adapter,known) {
   const media=[];
-  for await(const item of adapter.list(signal())) media.push(item);
+  for await(const item of known?adapter.listIncrementally(signal(),known):adapter.list(signal())) media.push(item);
   return media;
 }
 test('read-only Canon HTTP adapter identifies, pages both cards, streams originals, and fetches a JPEG preview',async t=>{
@@ -107,6 +109,19 @@ test('read-only Canon HTTP adapter identifies, pages both cards, streams origina
   assert.deepEqual(await adapter.thumbnail(media[0],signal()),Buffer.from([255,216,255,217]));
   assert.ok(requests.every(([method])=>method==='GET'));
   assert.ok(requests.some(([,path])=>path===directory+'?kind=list&page=2'));
+});
+test('a filename scan finds a replacement at the same count without rereading unchanged metadata',async t=>{
+  const {adapter,requests,scenario}=await fixture(t);
+  const initial=await gather(adapter);
+  assert.deepEqual(await adapter.cardInventory(signal()),[
+    {slot:'card1',capacity:1000,count:101},{slot:'card2',capacity:2000,count:1}]);
+  const known=new Map(initial.map(item=>[item.path,item]));
+  scenario.replace=true;
+  requests.length=0;
+  await adapter.identify(signal());
+  const refreshed=await gather(adapter,known);
+  assert.deepEqual(refreshed.map(item=>item.path),[file,replacement,movie]);
+  assert.deepEqual(requests.filter(([,path])=>path.endsWith('?kind=info')),[['GET',replacement+'?kind=info']]);
 });
 test('Canon adapter rejects identity mismatches, escaped links, changed files and wrong original lengths',async t=>{
   const {adapter,requests,scenario}=await fixture(t);

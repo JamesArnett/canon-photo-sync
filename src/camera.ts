@@ -8,9 +8,12 @@ export type Media = {
   key: string; storage: string; path: string; name: string;
   size?: number; captured?: string; modified?: string; sha256?: string;
 };
+export type CardInventory = { slot: string; capacity?: number; count: number };
 export interface CameraAdapter {
   identify(signal: AbortSignal): Promise<Identity>;
   list(signal: AbortSignal): AsyncIterable<Media>;
+  listIncrementally?(signal: AbortSignal, known: ReadonlyMap<string,Media>): AsyncIterable<Media>;
+  cardInventory?(signal: AbortSignal): Promise<CardInventory[] | undefined>;
   open(media: Media, signal: AbortSignal): Promise<Readable>;
   thumbnail?(media: Media, signal: AbortSignal): Promise<Uint8Array | undefined>;
 }

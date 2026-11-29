@@ -127,7 +127,8 @@ export function web(ctx:Context) {
         const next=settingsSchema.parse(await body(req));
         await paths.check(next.destination);
         db.prepare("INSERT INTO settings VALUES ('general',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(next));
-        engine.wake();
+        if ((settings.paused && !next.paused) || settings.media.join(',') !== next.media.join(',')) engine.wake();
+        else engine.tick();
         return json(res,200,next);
       }
       if (method==='GET' && path==='/api/cameras') return json(res,200,cameras);
@@ -152,7 +153,12 @@ export function web(ctx:Context) {
             db.prepare("INSERT INTO cameras VALUES (?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config").run(next.id,JSON.stringify(next));
             db.exec('COMMIT');
           } catch (error) {db.exec('ROLLBACK');throw error;}
-          engine.wake(next.id);
+          if (!existing || (!existing.enabled && next.enabled) || (existing.paused && !next.paused) ||
+              existing.address !== next.address || existing.secretRef !== next.secretRef ||
+              existing.mode !== next.mode || existing.cardRecording !== next.cardRecording ||
+              existing.timeZone !== next.timeZone || existing.media?.join(',') !== next.media?.join(',')) {
+            engine.wake(next.id);
+          } else engine.tick();
           return json(res,200,next);
         }
         if (method==='DELETE'&&existing&&!action) {

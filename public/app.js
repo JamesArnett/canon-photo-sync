@@ -91,46 +91,78 @@ const href = (text,url,style)=>{const link=element('a',text,style);link.href=url
 const values = (form,keys) => Object.fromEntries(keys.map(key=>[key,form.get(key)]));
 function statusPanel(title,value) {return add(element('div',undefined,'tile'),element('div',value,'metric'),element('div',title,'muted'));}
 async function dashboard(epoch) {
+  const pauseAll=button('Pause all',async()=>{
+    const {settings}=await api('/api/settings');
+    await api('/api/settings','PUT',{...settings,paused:!settings.paused});await renderView();
+  });
+  const controls=commands(command('Synchronize now','/api/sync'),pauseAll,
+    command('Retry failed','/api/retry'),href('View activity','#activity','button'));
+  const metrics=element('div',undefined,'grid metrics');
+  const lastImport=element('p',undefined,'muted');
+  const cameraGrid=element('div',undefined,'grid');
+  const emptyCameras=element('p','Add a camera to begin importing.','muted');
+  const current=element('div');
+  const recent=element('div');
+  const cameraCards=new Map();
+  main.replaceChildren(add(element('div',undefined,'heading'),element('h1','Dashboard'),controls),
+    metrics,lastImport,element('h2','Cameras'),cameraGrid,emptyCameras,
+    section('Current transfers',current),element('h2','Recent photographs'),recent);
   refresh=async()=>{
     const status=await api('/api/status');
     if(epoch!==generation)return;
     connection.textContent='Connected';
-    if (!document.activeElement?.closest('#dashboard-controls, #camera-status')) render(status);
-    else updateTransferStatus(status);
+    render(status);
   };
-  function updateTransferStatus(status) {
-    const target=main.querySelector('#current-transfers');
-    if(target)target.replaceChildren(status.active.length?add(element('div',undefined,'grid'),...status.active.map(item=>{
+  function updateTransferStatus(status,scanning) {
+    current.replaceChildren(status.active.length?add(element('div',undefined,'grid'),...status.active.map(item=>{
       const bar=element('progress');
       if(item.size){bar.max=item.size;bar.value=item.bytes;}
       bar.setAttribute('aria-label','Transfer progress');
       return entry(item.name,element('p',status.cameras.find(camera=>camera.id===item.camera)?.name??'Camera'),
         bar,element('small',bytes(item.bytes)+' / '+bytes(item.size)+' · '+bytes(item.speed)+'/s · '+seconds(item.elapsed)+' elapsed · '+seconds(item.remaining)+' remaining'));
-    })):element('p','No active transfers','muted'));
+    })):element('p',scanning.size?'Waiting for camera card scan to finish.':'No active transfers','muted'));
   }
   function render(status) {
     const count=state=>status.counts.find(item=>item.status===state)?.count??0;
     const done=status.counts.find(item=>item.status==='done');
-    const controls=commands(command('Synchronize now','/api/sync'),button(status.paused?'Resume all':'Pause all',async()=>{
-      const {settings}=await api('/api/settings');
-      await api('/api/settings','PUT',{...settings,paused:!status.paused});await renderView();
-    }),command('Retry failed','/api/retry'),href('View activity','#activity','button'));
-    controls.id='dashboard-controls';
-    const cameraGrid=element('div',undefined,'grid');cameraGrid.id='camera-status';
+    const scanning=new Set(status.cameras.filter(camera=>camera.scanning&&camera.status!=='disabled'&&camera.status!=='paused').map(camera=>camera.id));
+    const ids=new Set(status.cameras.map(camera=>camera.id));
+    for(const [id,card] of cameraCards) {
+      if(!ids.has(id)){card.tile.remove();cameraCards.delete(id);}
+    }
+    pauseAll.textContent=status.paused?'Resume all':'Pause all';
+    metrics.replaceChildren(statusPanel('Service uptime',seconds(status.uptime/1000)),statusPanel('Connected cameras',status.cameras.filter(row=>['connected','synchronizing','busy'].includes(row.status)).length),
+      statusPanel('Pending',count('queued')),statusPanel('Active',status.active.length),statusPanel('Failed or needs review',count('failed')+count('review')),
+      statusPanel('Imported files',done?.count??0),statusPanel('Imported data',bytes(done?.bytes??0)),statusPanel('Destination free',bytes(status.free)));
+    lastImport.textContent='Last completed import '+time(done?.last);
+    cameraGrid.hidden=!status.cameras.length;
+    emptyCameras.hidden=!!status.cameras.length;
     for(const camera of status.cameras) {
+      let card=cameraCards.get(camera.id);
+      if(!card) {
+        const details=element('div');
+        const pause=button('Pause camera',async()=>{
+          const row=(await api('/api/cameras')).find(row=>row.id===camera.id);
+          const {id,created,...config}=row;
+          await api('/api/cameras/'+id,'PUT',{...config,paused:!config.paused});await renderView();
+        });
+        const tile=entry(camera.name,details,commands(command('Sync camera','/api/sync','POST',{camera:camera.id}),pause));
+        card={tile,details,pause};
+        cameraCards.set(camera.id,card);
+        cameraGrid.append(tile);
+      }
+      card.tile.firstElementChild.textContent=camera.name;
+      card.pause.textContent=camera.paused?'Resume camera':'Pause camera';
       const counts=state=>status.cameraCounts.find(row=>row.camera===camera.id&&row.status===state)?.count??0;
-      cameraGrid.append(entry(camera.name,element('p',camera.status,'pill'),element('p',(camera.identity?.model??'Model pending')+' · '+camera.address,'muted'),
+      card.details.replaceChildren(...[
+        element('p',scanning.has(camera.id)?'Scanning cards':camera.status,'pill'),
+        element('p',(camera.identity?.model??'Model pending')+' · '+camera.address,'muted'),
         element('p','Queued '+counts('queued')+' · Failed '+(counts('failed')+counts('review'))),
         element('p','Last connection '+time(camera.lastConnection)+' · Last synchronization '+time(camera.lastSync),'muted'),
         camera.identity?.battery!=null&&element('p','Battery '+camera.identity.battery+'%'),
         camera.identity?.free!=null&&element('p','Camera storage '+bytes(camera.identity.free)),
         camera.estimate&&element('p','Latest discovery · '+camera.estimate.files+' files · '+bytes(camera.estimate.bytes)+(camera.estimate.unknown?' + unknown sizes':'')),
-        camera.error&&element('p',camera.error,'danger'),
-        commands(command('Sync camera','/api/sync','POST',{camera:camera.id}),button(camera.paused?'Resume camera':'Pause camera',async()=>{
-          const row=(await api('/api/cameras')).find(row=>row.id===camera.id);
-          const {id,created,...config}=row;
-          await api('/api/cameras/'+id,'PUT',{...config,paused:!config.paused});await renderView();
-        }))));
+        camera.error&&element('p',camera.error,'danger')].filter(Boolean));
     }
     const previews=add(element('div',undefined,'grid'),...status.recent.map(item=>{
       const preview=element(item.thumbnail?'img':'div',item.thumbnail?undefined:item.kind.toUpperCase(),item.thumbnail?'preview':'preview placeholder');
@@ -140,16 +172,8 @@ async function dashboard(epoch) {
         element('p',(status.cameras.find(row=>row.id===item.camera)?.name??'Archived camera')+' · '+item.kind.toUpperCase()),
         element('small',(media.captured?'Captured '+time(media.captured):'Camera file modified '+time(media.modified))+' · Imported '+time(item.completed)+' · '+item.status+' · '+item.verification));
     }));
-    const current=element('div');current.id='current-transfers';
-    main.replaceChildren(add(element('div',undefined,'heading'),element('h1','Dashboard'),controls),
-      add(element('div',undefined,'grid metrics'),statusPanel('Service uptime',seconds(status.uptime/1000)),statusPanel('Connected cameras',status.cameras.filter(row=>['connected','synchronizing','busy'].includes(row.status)).length),
-        statusPanel('Pending',count('queued')),statusPanel('Active',status.active.length),statusPanel('Failed or needs review',count('failed')+count('review')),
-        statusPanel('Imported files',done?.count??0),statusPanel('Imported data',bytes(done?.bytes??0)),statusPanel('Destination free',bytes(status.free))),
-      element('p','Last completed import '+time(done?.last),'muted'),element('h2','Cameras'),
-      status.cameras.length?cameraGrid:element('p','Add a camera to begin importing.','muted'),
-      section('Current transfers',current),element('h2','Recent photographs'),
-      status.recent.length?previews:element('p','Imported photographs will appear here.','muted'));
-    updateTransferStatus(status);
+    recent.replaceChildren(status.recent.length?previews:element('p','Imported photographs will appear here.','muted'));
+    updateTransferStatus(status,scanning);
   }
   await refresh();
 }

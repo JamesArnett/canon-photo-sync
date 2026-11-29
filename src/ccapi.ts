@@ -1,4 +1,4 @@
-import type { CameraAdapter, Identity, Media } from './camera.js';
+import type { CameraAdapter, CardInventory, Identity, Media } from './camera.js';
 import type { CameraConfig } from './config.js';
 import { CameraBusy, CameraProtocolError } from './camera.js';
 import { CameraHttpError, CameraUnavailable, type CameraTransport } from './transport.js';
@@ -50,12 +50,14 @@ function date(value:unknown,formatter?:Intl.DateTimeFormat) {
 
 export class CanonR6MarkII implements CameraAdapter {
   private identity?:Identity;
+  private storage?:Promise<Record<string,unknown>[] | undefined>;
   private readonly timeZoneFormatter?:Intl.DateTimeFormat;
   constructor(private readonly camera:Readonly<CameraConfig>,private readonly api:Api) {
     if(camera.timeZone) this.timeZoneFormatter=new Intl.DateTimeFormat('en',{timeZone:camera.timeZone,timeZoneName:'longOffset'});
   }
-  async identify(signal:AbortSignal) {
+  async identify(signal:AbortSignal):Promise<Identity> {
     this.identity=undefined;
+    this.storage=undefined;
     const result=object(await this.api.json('/ccapi/ver100/deviceinformation',signal));
     const {serialnumber:serial,productname:model}=result;
     if(typeof serial!=='string' || !serial || serial.length>128 || typeof model!=='string' ||
@@ -91,28 +93,35 @@ export class CanonR6MarkII implements CameraAdapter {
     if(!unsigned(result.filesize)) throw new CameraProtocolError('Invalid Canon CCAPI file size');
     return {size:result.filesize,modified:date(result.lastmodifieddate,this.timeZoneFormatter)};
   }
-  private async metrics(signal:AbortSignal,identity:Identity) {
-    const collect=async<T>(path:string,field:string,map:(rows:unknown[])=>T) => {
-      try { return map(list(await this.api.json(path,signal),field,8)); }
-      catch(error) {
-        signal.throwIfAborted();
-        if(!(error instanceof CameraProtocolError || error instanceof CameraBusy || error instanceof CameraUnavailable)) throw error;
-      }
-    };
-    identity.free=await collect('/ccapi/ver110/devicestatus/storage','storagelist',rows=>{
-      const sizes=rows.map(row=>object(row).spacesize);
-      if(sizes.length && sizes.every(unsigned)) {
-        const total=sizes.reduce((sum,size)=>sum+size,0);
-        if(unsigned(total)) return total;
-      }
-    });
-    identity.battery=await collect('/ccapi/ver110/devicestatus/batterylist','batterylist',rows=>{
-      const levels=rows.map(object).filter(row=>row.kind==='battery' &&
-        typeof row.level==='string' && /^(?:100|[0-9]{1,2})$/.test(row.level)).map(row=>Number(row.level));
-      if(levels.length) return Math.min(...levels);
-    });
+  private async statusList(path:string,field:string,signal:AbortSignal) {
+    try { return list(await this.api.json(path,signal),field,8).map(object); }
+    catch(error) {
+      signal.throwIfAborted();
+      if(!(error instanceof CameraProtocolError || error instanceof CameraBusy || error instanceof CameraUnavailable)) throw error;
+    }
   }
-  async *list(signal:AbortSignal) {
+  async cardInventory(signal:AbortSignal):Promise<CardInventory[] | undefined> {
+    const identity=await this.verify(signal);
+    const rows=await (this.storage ??= this.statusList('/ccapi/ver110/devicestatus/storage','storagelist',signal));
+    if(!rows) return;
+    const sizes=rows.map(row=>row.spacesize);
+    if(sizes.length && sizes.every(unsigned)) {
+      const total=sizes.reduce((sum,size)=>sum+size,0);
+      if(unsigned(total)) identity.free=total;
+    }
+    const cards:CardInventory[]=[];
+    for(const row of rows) {
+      const {name:slot,contentsnumber:count}=row;
+      const capacity=row.maxsize ?? row.maxize;
+      if(typeof slot!=='string' || !slot || !unsigned(count) || cards.some(card=>card.slot===slot)) return;
+      cards.push({slot,count,capacity:unsigned(capacity)?capacity:undefined});
+    }
+    return cards.sort((a,b)=>a.slot.localeCompare(b.slot));
+  }
+  list(signal:AbortSignal) {
+    return this.listIncrementally(signal,new Map());
+  }
+  async *listIncrementally(signal:AbortSignal,known:ReadonlyMap<string,Media>) {
     const identity=await this.verify(signal);
     const cards=list(await this.api.json(contents,signal),'path',8).map(entry=>this.child(entry,contents));
     const preferCardOne=this.camera.cardRecording==='duplicate-stills' &&
@@ -136,15 +145,19 @@ export class CanonR6MarkII implements CameraAdapter {
             if(!mediaType.test(file.name)) continue;
             const stillPath=primaryStills && !movieType.test(file.name) ? file.path.slice(card.path.length) : undefined;
             if(card.name==='card2' && stillPath && primaryStills?.has(stillPath)) continue;
-            const details=await this.details(file.path,signal);
-            if(card.name==='card1' && stillPath && details.size>0) primaryStills?.add(stillPath);
-            yield {key:file.path,path:file.path,storage:card.name,name:file.name,...details};
+            const details=known.get(file.path) ?? await this.details(file.path,signal);
+            if(card.name==='card1' && stillPath && (details.size??0)>0) primaryStills?.add(stillPath);
+            yield {key:file.path,path:file.path,storage:card.name,name:file.name,size:details.size,modified:details.modified};
           }
         }
         if(seen!==counts.contentsnumber) throw new CameraBusy('Camera library changed during enumeration');
       }
     }
-    await this.metrics(signal,identity);
+    await this.cardInventory(signal);
+    const rows=await this.statusList('/ccapi/ver110/devicestatus/batterylist','batterylist',signal);
+    const levels=rows?.filter(row=>row.kind==='battery' &&
+      typeof row.level==='string' && /^(?:100|[0-9]{1,2})$/.test(row.level)).map(row=>Number(row.level));
+    if(levels?.length) identity.battery=Math.min(...levels);
   }
   async open(media:Media,signal:AbortSignal) {
     await this.verify(signal);
