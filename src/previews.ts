@@ -34,13 +34,14 @@ async function smallOriginal(path: string) {
 }
 
 export class Previews {
-  private readonly jobs: (() => Promise<void>)[] = [];
+  private readonly jobs: {camera:string; run:()=>Promise<void>}[] = [];
   private running?: Promise<void>;
+  private runningCamera?: string;
   constructor(readonly db: Database, readonly directory: string, private readonly limit: () => number) {}
   async initialize() { await mkdir(this.directory,{recursive:true,mode:0o700}); await this.trim(); }
   schedule(row: Transfer, adapter: CameraAdapter, media: Media, serial: string) {
     if (this.jobs.length >= 24 || !this.limit() || ['mp4','mov'].includes(row.kind)) return;
-    this.jobs.push(async () => {
+    this.jobs.push({camera:row.camera,run:async () => {
       const signal=AbortSignal.timeout(10000);
       let bytes: Uint8Array|undefined;
       if (adapter.thumbnail) {
@@ -55,14 +56,22 @@ export class Previews {
       await writeFile(join(this.directory,row.id+'.jpg'),bytes,{flag:'wx',mode:0o600});
       this.db.prepare('UPDATE transfers SET thumbnail=? WHERE id=?').run(row.id,row.id);
       await this.trim();
-    });
+    }});
     this.run();
   }
   private run() {
     if (this.running) return;
     const job = this.jobs.shift();
-    if (job) this.running = job().catch(() => {}).finally(() => { this.running = undefined; this.run(); });
+    if (job) {
+      this.runningCamera=job.camera;
+      this.running=job.run().catch(() => {}).finally(() => {
+        this.running=undefined;
+        this.runningCamera=undefined;
+        this.run();
+      });
+    }
   }
+  hasPending(camera:string) { return this.runningCamera===camera || this.jobs.some(job=>job.camera===camera); }
   async stop() { this.jobs.length=0; await this.running; }
   async trim() {
     const entries = await Promise.all((await readdir(this.directory)).filter(name=>/^[0-9a-f-]{36}\.jpg$/.test(name)).map(async name=>{

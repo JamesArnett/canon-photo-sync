@@ -16,6 +16,7 @@ export interface CameraAdapter {
   cardInventory?(signal: AbortSignal): Promise<CardInventory[] | undefined>;
   open(media: Media, signal: AbortSignal): Promise<Readable>;
   thumbnail?(media: Media, signal: AbortSignal): Promise<Uint8Array | undefined>;
+  standby?(signal: AbortSignal): Promise<void>;
 }
 
 export class SimulatedCamera implements CameraAdapter {

@@ -18,7 +18,7 @@ export async function until(fn,timeout=8000) {
   while(Date.now()<end){if(await fn())return;await wait(25);}
   assert.fail('Condition timed out');
 }
-async function setup(t) {
+async function setup(t,{previewPending}={}) {
   const root=await mkdtemp(join(tmpdir(),'canon-engine-'));
   const dest=join(root,'import');await mkdir(dest);
   const path=join(root,'state.sqlite');
@@ -29,7 +29,7 @@ async function setup(t) {
   const paths=new ImportPaths([dest]);
   const events=[];
   let engine;
-  const create=()=>new Engine(db,paths,()=>({settings,cameras:[...cameras]}),camera=>adapters.get(camera.id),(...event)=>events.push(event));
+  const create=()=>new Engine(db,paths,()=>({settings,cameras:[...cameras]}),camera=>adapters.get(camera.id),(...event)=>events.push(event),undefined,undefined,previewPending,()=>true);
   engine=create();
   t.after(async()=>{await engine.stop();db.close();await rm(root,{recursive:true,force:true});});
   const attach=(serial,adapter)=>{
@@ -97,6 +97,22 @@ function trackedInventory(media) {
   camera.open=(item,signal)=>{actions.push(`download ${item.key}`);return open(item,signal);};
   return {camera,actions};
 }
+test('retrying a failed import uses the existing inventory even when a poll is due',async t=>{
+  const x=await setup(t);
+  const {camera,actions}=trackedInventory([item(1)]);
+  x.attach('a',camera);
+  x.db.prepare('INSERT INTO cameras VALUES (?,?)').run('a',JSON.stringify(x.cameras[0]));
+  x.settings.retries=0;
+  x.settings.minimumBytes=Number.MAX_SAFE_INTEGER;
+  await x.drive(()=>x.rows()[0]?.status==='failed');
+
+  x.settings.minimumBytes=0;
+  x.engine.states.get('a').next=0;
+  x.engine.retryFailed(x.rows()[0].id);
+  await until(()=>x.rows()[0]?.status==='done');
+
+  assert.deepEqual(actions,['counts','full','download 1']);
+});
 test('idle checks with unchanged card counts skip filenames within the reconciliation interval',async t=>{
   const x=await setup(t);
   const {camera,actions}=trackedInventory([]);
@@ -119,6 +135,71 @@ test('draining an import queue triggers a filename scan before the next poll',as
   assert.deepEqual(actions.slice(0,2),['counts','full']);
   assert.deepEqual(actions.slice(2,4).sort(),['download 1','download 2']);
   assert.deepEqual(actions.slice(4,7),['counts','filenames','download 3']);
+});
+test('automatic standby waits for a complete import, the final filename check and previews',async t=>{
+  let previewPending=true;
+  const x=await setup(t,{previewPending:()=>previewPending});
+  const {camera,actions}=trackedInventory([item(1)]);
+  const identify=camera.identify.bind(camera);
+  let identityChecks=0;
+  camera.identify=()=>{identityChecks++;return identify();};
+  camera.standby=async()=>{actions.push('standby');camera.online=false;};
+  x.attach('a',camera);
+  x.cameras[0].sleepAfterSync=true;
+  await x.drive(()=>x.engine.states.get('a')?.standbyPending==='automatic');
+  assert.deepEqual(actions,['counts','full','download 1','counts','filenames']);
+  assert.ok(x.events.some(([kind])=>kind==='completed'));
+
+  x.engine.tick();
+  assert.ok(!actions.includes('standby'));
+  previewPending=false;
+  await x.drive(()=>x.engine.states.get('a').status==='standby requested');
+  assert.equal(actions.at(-1),'standby');
+  assert.ok(x.events.some(([kind])=>kind==='standbyRequested'));
+  const quietUntil=x.engine.states.get('a').standbyUntil;
+  assert.ok(quietUntil>Date.now()+599_000);
+  const checksBeforeQuiet=identityChecks;
+  x.engine.wake('a');
+  assert.equal(x.engine.beginCameraDiagnostic('a'),undefined);
+  await x.restart();
+  x.engine.tick();
+  assert.equal(x.engine.states.get('a').standbyUntil,quietUntil);
+  assert.equal(identityChecks,checksBeforeQuiet);
+  assert.equal(actions.filter(action=>action==='standby').length,1);
+  assert.ok(!x.events.some(([kind])=>kind==='disconnected'));
+});
+test('manual standby is opt-in, requires a fresh filename check, and rejects failed work',async t=>{
+  const x=await setup(t);
+  const {camera,actions}=trackedInventory([item(1)]);
+  camera.standby=async()=>{actions.push('standby');};
+  x.attach('a',camera);
+  x.settings.retries=0;
+  x.settings.minimumBytes=Number.MAX_SAFE_INTEGER;
+  await x.drive(()=>x.rows()[0]?.status==='failed');
+  assert.equal(x.engine.requestStandby(x.cameras[0]),false);
+  assert.ok(!actions.includes('standby'));
+
+  x.db.exec('UPDATE transfers SET status=\'queued\',retry=0,attempts=0');
+  x.settings.minimumBytes=0;
+  await x.drive(()=>x.events.some(([kind])=>kind==='completed'));
+  assert.ok(!actions.includes('standby'));
+  assert.equal(x.engine.requestStandby(x.cameras[0]),true);
+  await x.drive(()=>x.engine.states.get('a').status==='standby requested');
+  assert.deepEqual(actions.slice(-3),['counts','filenames','standby']);
+});
+test('an unconfirmed standby is not repeated and still pauses polls',async t=>{
+  const x=await setup(t);
+  const {camera,actions}=trackedInventory([]);
+  camera.standby=async()=>{actions.push('standby');throw Error('connection closed');};
+  x.attach('a',camera);
+  await x.drive(()=>x.engine.states.get('a')?.status==='connected');
+  assert.equal(x.engine.requestStandby(x.cameras[0]),true);
+  await x.drive(()=>x.engine.states.get('a').status==='standby unconfirmed');
+  const completed=actions.length;
+  x.engine.wake('a');
+  assert.equal(x.engine.requestStandby(x.cameras[0]),false);
+  assert.equal(actions.length,completed);
+  assert.ok(!x.events.some(([kind])=>kind==='standbyRequested'));
 });
 for (const {minutes,description} of [{minutes:1,description:'a brief disconnect uses the ready queue'},
   {minutes:6,description:'a long disconnect reconciles the card first'}]) {

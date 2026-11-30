@@ -36,11 +36,13 @@ const config=()=>{
     cameras:db.prepare('SELECT config FROM cameras').all().map(row=>JSON.parse(row.config))};
 };
 const source=new SimulatedCamera('SIM-BROWSER',[{key:'1',storage:'first',path:'first/Sample.JPG',name:'Sample.JPG',size:1024}]);
+let standbyCommands=0;
+source.standby=async()=>{standbyCommands++;source.online=false;};
 const adapter=()=>source;
-const engine=new Engine(db,paths,config,adapter);
+const engine=new Engine(db,paths,config,adapter,undefined,undefined,undefined,undefined,()=>true);
 const push=new Push(db,await vapid(join(root,'vapid.json')),mockPush().send,()=>config().settings);
 const auth=new Auth(bootstrap,'synthetic',await provider.config());
-const server=web({bootstrap,auth,db,engine,paths,push,previews,config,adapter,validateCamera:async()=>{}});
+const server=web({bootstrap,auth,db,engine,paths,push,previews,config,adapter,validateCamera:async()=>{},builtInCanon:true});
 server.listen(port,'127.0.0.1');await once(server,'listening');
 engine.start();
 let browser;
@@ -59,6 +61,9 @@ try {
   await page.getByRole('link',{name:'Sign in',exact:true}).click();
   await page.getByRole('heading',{name:'Dashboard',exact:true}).waitFor();
   await page.getByRole('link',{name:'Cameras',exact:true}).click();
+  await page.getByText('The Canon adapter downloads one file at a time.',{exact:true}).waitFor();
+  assert.equal(await page.getByLabel('Concurrent transfers',{exact:true}).count(),0);
+  assert.equal(await page.getByLabel('Sleep after sync',{exact:true}).isChecked(),false);
   await page.getByLabel('Friendly name').fill('Fixture camera');
   await page.getByLabel('Address including scheme and port').fill('https://camera.fixture.invalid');
   await page.getByLabel('Expected serial number').fill('SIM-BROWSER');
@@ -80,6 +85,7 @@ try {
   await page.route(statusRoute,async route=>{
     const response=await route.fetch();
     const status=await response.json();
+    status.uptime=39_562_000;
     status.active=[];
     status.cameras[0].scanning=true;
     status.cameraCounts.push({camera:status.cameras[0].id,status:'queued',count:7});
@@ -88,6 +94,7 @@ try {
   await page.getByText('Scanning cards',{exact:true}).waitFor();
   await page.getByText('Waiting for camera card scan to finish.',{exact:true}).waitFor();
   await page.getByText('Queued 7 · Failed 0',{exact:true}).waitFor();
+  await page.getByText('10h 59m 22s',{exact:true}).waitFor();
   assert.equal(await syncCamera.evaluate(node=>node===document.activeElement),true);
   await page.unroute(statusRoute);
   await page.getByRole('link',{name:'Activity',exact:true}).click();
@@ -102,6 +109,11 @@ try {
   await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');
   assert.equal(config().settings.appearance,'dark');
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await page.getByRole('link',{name:'Dashboard',exact:true}).click();
+  page.once('dialog',dialog=>dialog.accept());
+  await page.getByRole('button',{name:'Sleep camera now',exact:true}).click();
+  await page.getByText('standby requested',{exact:true}).waitFor();
+  assert.equal(standbyCommands,1);
   await page.evaluate(()=>navigator.serviceWorker.ready);
   const cached=await page.evaluate(async()=>Promise.all((await caches.keys()).map(async key=>(await (await caches.open(key)).keys()).map(row=>new URL(row.url).pathname))));
   assert.ok(cached.flat().includes('/'));
@@ -115,7 +127,7 @@ try {
   await page.getByRole('button',{name:'Sign out'}).click();
   await page.getByRole('link',{name:'Sign in',exact:true}).waitFor();
   assert.deepEqual(errors,[]);
-  console.log('Chromium mobile viewport smoke passed: signed OIDC, configuration, import, scan status with focused controls, history, directory picker, theme, service worker, offline shell, logout.');
+  console.log('Chromium mobile viewport smoke passed: signed OIDC, configuration, import, scan status, manual standby, history, directory picker, theme, service worker, offline shell, logout.');
 } finally {
   await browser?.close();
   server.closeAllConnections();await new Promise(done=>server.close(done));

@@ -31,13 +31,13 @@ export class CameraDigest {
     if(this.challenge?.nonce!==nonce) this.count=0;
     this.challenge={realm,nonce,opaque};
   }
-  authorization(url:URL) {
+  authorization(url:URL,method:'GET'|'PUT'='GET') {
     if(!this.challenge) return;
     const {realm,nonce,opaque}=this.challenge;
     const uri=url.pathname+url.search;
     const count=(++this.count).toString(16).padStart(8,'0');
     const random=randomBytes(16).toString('hex');
-    const response=md5([md5(this.username+':'+realm+':'+this.password),nonce,count,random,'auth',md5('GET:'+uri)].join(':'));
+    const response=md5([md5(this.username+':'+realm+':'+this.password),nonce,count,random,'auth',md5(method+':'+uri)].join(':'));
     const fields=[
       'username='+quote(this.username),'realm='+quote(realm),'nonce='+quote(nonce),'uri='+quote(uri),
       'algorithm=MD5','qop=auth','nc='+count,'cnonce='+quote(random),'response='+quote(response)

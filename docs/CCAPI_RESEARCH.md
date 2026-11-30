@@ -14,7 +14,9 @@ Canon added CCAPI to the EOS R6 Mark II in firmware 1.7.0. The supplied **Camera
 
 Section 3.2 and the common 401 description specify Digest authentication. The application supports Canon's MD5 challenge with `qop=auth` over verified HTTPS. CA trust can be selected by credential profile. The app allows an HTTP camera URL for unauthenticated operation on an approved local network. Where camera HTTPS is available, prefer it. The NAS daemon never sends Synology credentials to a camera.
 
-Canon documents UPnP discovery, event monitoring and polling, and byte-range downloads. Canon Photo Sync uses an explicit camera address, periodic enumeration, and whole-file streaming. A busy camera is retried, and the built-in adapter permits one simultaneous transfer per camera. The app sends only GET requests; its adapter exposes no capture or camera settings operations. When an optional custom `ccapiModule` is configured in the bootstrap, that trusted module still takes precedence.
+Canon documents UPnP discovery, event monitoring and polling, and byte-range downloads. Canon Photo Sync uses an explicit camera address, periodic enumeration, and whole-file streaming. A busy camera is retried, and the built-in adapter permits one simultaneous transfer per camera. Importing uses only GET requests. Immediate standby is the sole camera write and requires an explicit manual request or per-camera opt-in. When an optional custom `ccapiModule` is configured in the bootstrap, that trusted module still takes precedence.
+
+Section 4.7.5 describes the v1.2.0 content GET as unavailable while another content retrieval is in progress. The built-in adapter uses one download slot per camera. The global concurrency setting lets separate cameras transfer independently.
 
 ## Detection without a full metadata scan
 
@@ -32,6 +34,12 @@ A count is a cheap change signal. Deleting one file and adding another, replacin
 The built-in Canon adapter reconciles the card at first connection, after a disconnect it observed for at least five minutes, or when storage slots or reported capacities change. For a shorter disconnect with matching storage, it verifies the camera and resumes queued work using the last complete inventory. Each original still gets its own size and modification-time check before downloading.
 
 After the queue drains, compare file paths on each card and fetch metadata for paths absent from the last inventory. New files can start another download sequence. While idle, unchanged card counts allow skipping filename checks for up to five minutes. Recheck file metadata after an hour at the next opportunity or when the user requests a manual sync. That catches edits or replacements at a path that stayed the same between filename checks. These intervals do not interrupt ready downloads. Event polling remains a candidate for hardware testing.
+
+## Standby
+
+The Canon CCAPI Reference v1.4.0 Rev. 1.6 §4.5.9 documents immediate standby through `/ccapi/ver100/functions/autopoweroff`. Photo Sync verifies the camera identity over HTTPS and checks that the camera advertises `immediately` before sending the fixed standby request. Canon suspends the ordinary Auto Power Off timer while CCAPI is active.
+
+**Sleep after sync** is off by default and is available per camera. It requires a successful import, a completed filename check, and no outstanding or failed transfers. The dashboard's **Sleep camera now** action also checks filenames and waits for pending previews. After a standby request, Photo Sync pauses camera checks for ten minutes, even across a daemon restart. The dashboard distinguishes an acknowledged request from one it could not confirm. Acknowledgment does not measure the camera's physical power state.
 
 ## First connection
 

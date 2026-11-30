@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from 'node:path';
 const absolute = z.string().min(1).max(4096).refine(path => isAbsolute(path) && resolve(path) === path && path !== '/');
 const https = z.url({ protocol: /^https$/ });
 const strings = z.array(z.string().min(1).max(256)).max(100);
-export const events = ['completed','completedErrors','transferFailed','connected','disconnected','interrupted','stalled','lowBattery','cameraSpace','nasSpace','destination','cameraError','applicationError'] as const;
+export const events = ['completed','completedErrors','standbyRequested','transferFailed','connected','disconnected','interrupted','stalled','lowBattery','cameraSpace','nasSpace','destination','cameraError','applicationError'] as const;
 export const preferences = z.partialRecord(z.enum(events), z.boolean());
 const media = z.array(z.enum(['jpg','jpeg','cr3','hif','heif','heic','mp4','mov'])).min(1).max(8);
 const layout = z.enum(['flat','date','camera','camera-date']);
@@ -31,6 +31,7 @@ export const settingsSchema = z.object({
 export const cameraSchema = z.object({
   name: z.string().trim().min(1).max(100),
   enabled: z.boolean().default(true), paused: z.boolean().default(false),
+  sleepAfterSync: z.boolean().default(false),
   address: z.url().refine(value => {
     const url = new URL(value);
     return ['http:','https:'].includes(url.protocol) && url.pathname === '/' &&

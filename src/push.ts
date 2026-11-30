@@ -8,7 +8,7 @@ import ipaddr from 'ipaddr.js';
 import type { Database } from './store.js';
 import { preferences, type EventKind, type Settings } from './config.js';
 
-const enabled = new Set<EventKind>(['completed','completedErrors','transferFailed','interrupted','stalled','nasSpace','destination','cameraError','applicationError']);
+const enabled = new Set<EventKind>(['completed','completedErrors','standbyRequested','transferFailed','interrupted','stalled','nasSpace','destination','cameraError','applicationError']);
 const urgent = new Set<EventKind>(['transferFailed','interrupted','stalled','nasSpace','destination','applicationError']);
 export function allowedPush(endpoint: string) {
   const url = new URL(endpoint);

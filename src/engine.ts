@@ -21,7 +21,8 @@ interface CameraState {
   manifest?: string;
   estimate?: { files: number; bytes: number; unknown: number };
   error?: string; next: number; failures: number; scanning?: boolean; scanRequested?: boolean;
-  checkAfterTransfer?: boolean; offlineSince?: number;
+  checkFilenames?: boolean; offlineSince?: number;
+  standbyPending?: 'manual' | 'automatic'; standbyUntil?: number;
 }
 interface Inventory {
   files: Map<string,Media>; cards?: CardInventory[]; checkedAt: number; fullAt: number;
@@ -29,6 +30,8 @@ interface Inventory {
 const reconnectRescan = 5 * 60_000;
 const filenameRescan = 5 * 60_000;
 const metadataRescan = 60 * 60_000;
+const standbyQuietPeriod = 600_000;
+const standbyTimeout = 15_000;
 class IntegrityError extends Error {}
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 const exists = async (path: string) => lstat(path).catch(error => {
@@ -44,10 +47,11 @@ function validMedia(media: Media) {
     (media.sha256===undefined || (typeof media.sha256==='string' && /^[0-9a-f]{64}$/i.test(media.sha256)));
 }
 const hashString = (value: string) => createHash('sha256').update(value).digest('hex');
-const queuedFromManifest = `FROM transfers WHERE camera=? AND status='queued' AND EXISTS (
+const seenInManifest = `EXISTS (
   SELECT 1 FROM sightings WHERE sightings.camera=transfers.camera AND sightings.manifest=?
   AND sightings.fingerprint=CASE WHEN transfers.fingerprint LIKE 'manual:%' THEN json_extract(transfers.media,'$.originalFingerprint') ELSE transfers.fingerprint END
 )`;
+const queuedFromManifest = `FROM transfers WHERE camera=? AND status='queued' AND ${seenInManifest}`;
 
 export class Engine {
   readonly states = new Map<string, CameraState>();
@@ -58,12 +62,15 @@ export class Engine {
   private publication = Promise.resolve();
   private readonly alerts = new Map<string, number>();
   private readonly inventories = new Map<string,Inventory>();
+  private readonly diagnostics = new Map<string,number>();
   constructor(readonly db: Database, readonly paths: ImportPaths,
     readonly config: () => {settings: Settings; cameras: CameraConfig[]},
     readonly adapter: (camera: CameraConfig) => CameraAdapter,
     readonly notify: (kind: EventKind, camera: string, message: string, eventId?: string) => void = () => {},
     readonly preview: (row: Transfer, adapter: CameraAdapter, media: Media, serial: string) => void = () => {},
-    readonly cameraTransferLimit: (camera: CameraConfig) => number = camera => camera.concurrency) {}
+    readonly cameraTransferLimit: (camera: CameraConfig) => number = camera => camera.concurrency,
+    readonly previewPending: (camera: string) => boolean = () => false,
+    readonly allowStandby: () => boolean = () => false) {}
 
   emit(kind: EventKind, camera: string, message: string, cooldown = 0, eventId?: string) {
     const key = camera + ':' + kind;
@@ -115,6 +122,70 @@ export class Engine {
     }
     this.tick();
   }
+  retryFailed(id?: string) {
+    const sql = `UPDATE transfers SET status='queued',attempts=0,retry=0,error=NULL
+      WHERE status='failed' AND camera IN (SELECT id FROM cameras)`;
+    const retried = (id ? this.db.prepare(sql+' AND id=? RETURNING camera').all(id) :
+      this.db.prepare(sql+' RETURNING camera').all()) as {camera:string}[];
+    for (const camera of new Set(retried.map(row=>row.camera))) {
+      const state = this.states.get(camera);
+      if (!state || state.scanning) continue;
+      if (state.status !== 'connected') state.next = 0;
+      else if (this.db.prepare(`SELECT 1 FROM transfers WHERE camera=? AND status='queued' AND NOT ${seenInManifest} LIMIT 1`)
+        .get(camera,state.manifest ?? '')) state.checkFilenames = true;
+    }
+    if (retried.length) this.tick();
+  }
+  beginCameraDiagnostic(camera: string) {
+    const state=this.states.get(camera);
+    const quiet=this.db.prepare('SELECT 1 FROM camera_standby WHERE camera=? AND until>?').get(camera,Date.now());
+    if (state?.standbyPending || quiet) return;
+    this.diagnostics.set(camera,(this.diagnostics.get(camera)??0)+1);
+    return () => {
+      const remaining=(this.diagnostics.get(camera)??1)-1;
+      if (remaining) this.diagnostics.set(camera,remaining);
+      else this.diagnostics.delete(camera);
+    };
+  }
+  private hasUnresolvedWork(camera: string) {
+    return this.db.prepare(`SELECT 1 FROM transfers WHERE camera=?
+      AND status IN ('queued','downloading','publishing','cleanup','failed','review') LIMIT 1`).get(camera);
+  }
+  requestStandby(camera: CameraConfig) {
+    const state=this.states.get(camera.id);
+    if (!this.allowStandby() || new URL(camera.address).protocol!=='https:' || !camera.enabled || camera.paused ||
+        this.config().settings.paused || state?.status!=='connected' ||
+        state.standbyPending || state.standbyUntil || this.hasUnresolvedWork(camera.id)) return false;
+    state.standbyPending='manual';
+    state.checkFilenames=true;
+    this.tick();
+    return true;
+  }
+  private async enterStandby(camera: CameraConfig, state: CameraState) {
+    const signal=AbortSignal.any([this.shutdown.signal,AbortSignal.timeout(standbyTimeout)]);
+    const record=this.db.prepare(`INSERT INTO camera_standby VALUES (?,?,?)
+      ON CONFLICT(camera) DO UPDATE SET until=excluded.until,acknowledged=excluded.acknowledged`);
+    const started=Date.now();
+    record.run(camera.id,started+standbyQuietPeriod+standbyTimeout,0);
+    state.standbyUntil=started+standbyQuietPeriod+standbyTimeout;
+    state.status='requesting standby';
+    state.standbyPending=undefined;
+    let acknowledged=false;
+    try {
+      const adapter=this.adapter(camera);
+      if (!adapter.standby || new URL(camera.address).protocol!=='https:') throw new CameraProtocolError('Standby requires the Canon HTTPS adapter');
+      await adapter.standby(signal);
+      acknowledged=true;
+    } catch (error) {
+      state.error=error instanceof CameraProtocolError ? error.message : 'The camera did not confirm the standby request';
+    }
+    state.standbyUntil=Date.now()+standbyQuietPeriod;
+    record.run(camera.id,state.standbyUntil,Number(acknowledged));
+    state.status=acknowledged?'standby requested':'standby unconfirmed';
+    state.offlineSince=started;
+    state.failures=0;
+    if (acknowledged) this.emit('standbyRequested',camera.id,camera.name+' · Standby requested');
+  }
   track(action: Promise<void>) {
     const task = action.catch(() => this.emit('applicationError', '', 'A background operation failed', 60000));
     this.tasks.add(task);
@@ -139,22 +210,46 @@ export class Engine {
       if (!state) {
         const sync = this.db.prepare('SELECT completed FROM camera_sync WHERE camera=?').get(camera.id) as {completed:number}|undefined;
         state = {status:'disconnected',next:0,failures:0,lastSync:sync?.completed};
+        const quiet=this.db.prepare('SELECT until,acknowledged FROM camera_standby WHERE camera=?')
+          .get(camera.id) as {until:number;acknowledged:number}|undefined;
+        if (quiet) Object.assign(state,{status:quiet.acknowledged?'standby requested':'standby unconfirmed',standbyUntil:quiet.until});
         this.states.set(camera.id,state);
+      }
+      if (state.standbyUntil !== undefined) {
+        if (state.standbyUntil > now) continue;
+        this.db.prepare('DELETE FROM camera_standby WHERE camera=?').run(camera.id);
+        Object.assign(state,{status:'disconnected',next:0,standbyUntil:undefined,error:undefined});
       }
       const current = [...this.active.values()].filter(a => a.camera === camera.id);
       if (current.some(active => now - active.started > 30 * 60000 && !active.bytes)) {
         this.emit('stalled', camera.id, 'A transfer has made no progress', 3600000);
       }
       if (state.scanning) continue;
+      if (state.standbyPending==='automatic' && !camera.sleepAfterSync) state.standbyPending=undefined;
+      if (state.standbyPending && state.status==='connected' && !state.checkFilenames && !state.scanRequested && !current.length) {
+        if (!this.hasUnresolvedWork(camera.id)) {
+          try { this.updateBatch(camera,settings,state,now); }
+          catch { this.emit('applicationError',camera.id,'Could not persist batch status',60000); continue; }
+          if (!state.standbyPending || this.db.prepare('SELECT 1 FROM batches WHERE camera=?').get(camera.id)) continue;
+          if (this.previewPending(camera.id) || this.diagnostics.has(camera.id)) continue;
+          // If finishing previews took a while, verify the card filenames again just before sleeping.
+          const lastCheck=this.inventories.get(camera.id)?.checkedAt;
+          if (lastCheck!==undefined && now-lastCheck>30_000) state.checkFilenames=true;
+          else { this.track(this.enterStandby(camera,state)); continue; }
+        }
+        if (this.db.prepare("SELECT 1 FROM transfers WHERE camera=? AND status IN ('failed','review') LIMIT 1").get(camera.id)) {
+          state.standbyPending=undefined;
+        }
+      }
       const scanDue = !current.length && (state.scanRequested ||
-        (state.status === 'connected' && state.checkAfterTransfer) || state.next <= now);
+        (state.status === 'connected' && state.checkFilenames) || state.next <= now);
       const slots = Math.min(settings.concurrency - this.active.size, this.cameraTransferLimit(camera) - current.length);
       const canTransfer = state.status === 'connected' && !state.scanRequested;
       // A due poll can wait for ready work even when another camera holds all transfer slots.
       const limit = scanDue ? Math.max(1, slots) : slots;
       const rows = canTransfer && limit > 0 ? this.db.prepare(`SELECT * ${queuedFromManifest} AND retry<=? ORDER BY created LIMIT ?`)
         .all(camera.id, state.manifest ?? '', now, limit) as Transfer[] : [];
-      const waitingForRetry = scanDue && !rows.length && canTransfer && state.checkAfterTransfer &&
+      const waitingForRetry = scanDue && !rows.length && canTransfer && state.checkFilenames &&
         this.db.prepare(`SELECT 1 ${queuedFromManifest} LIMIT 1`).get(camera.id,state.manifest ?? '');
       if (scanDue && !rows.length && !waitingForRetry) {
         const requested = state.scanRequested === true;
@@ -198,6 +293,9 @@ export class Engine {
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     state.lastSync=now;
+    if (summary.failed) state.standbyPending=undefined;
+    if (summary.files && !summary.failed && camera.sleepAfterSync && this.allowStandby() &&
+        new URL(camera.address).protocol==='https:' && !this.hasUnresolvedWork(camera.id)) state.standbyPending ??= 'automatic';
   }
   private confirmConnection(camera: CameraConfig, settings: Settings, state: CameraState, identity: Identity) {
     if (state.status !== 'connected') this.emit('connected', camera.id, camera.name + ' connected');
@@ -209,8 +307,8 @@ export class Engine {
   }
   async scan(camera: CameraConfig, settings: Settings, state: CameraState, requested = false) {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30 * 60000)]);
-    const afterTransfer = state.checkAfterTransfer;
-    state.checkAfterTransfer = false;
+    const checkFilenames = state.checkFilenames;
+    state.checkFilenames = false;
     try {
       const adapter = this.adapter(camera);
       const identity = await adapter.identify(AbortSignal.any([signal, AbortSignal.timeout(15000)]));
@@ -227,13 +325,13 @@ export class Engine {
       const full = requested || !previous || now - previous.fullAt >= metadataRescan ||
         (offline && (!sameSlots || now - offlineSince >= reconnectRescan)) ||
         (cards !== undefined && previousCards !== undefined && !sameSlots);
-      if (!full && previous && (offline || (!afterTransfer && sameSlots && now - previous.checkedAt < filenameRescan &&
+      if (!full && previous && (offline || (!checkFilenames && sameSlots && now - previous.checkedAt < filenameRescan &&
           cards.every((card,index) => card.count === previousCards[index].count)))) {
         identity.battery ??= state.identity?.battery;
         this.confirmConnection(camera,settings,state,identity);
         // Let the last complete inventory drive queued work before checking what changed.
         if (offline) {
-          state.checkAfterTransfer = afterTransfer;
+          state.checkFilenames = checkFilenames;
           state.next = 0;
         }
         return;
@@ -278,7 +376,8 @@ export class Engine {
       if (estimate.files || !state.estimate) state.estimate = estimate;
     } catch (error) {
       if (this.shutdown.signal.aborted) return;
-      state.checkAfterTransfer = afterTransfer;
+      state.standbyPending=undefined;
+      state.checkFilenames = checkFilenames;
       if (error instanceof CameraBusy) {
         Object.assign(state,{status:'busy',error:undefined,next:Date.now()+jitter((camera.poll??settings.poll)*1000)});
         return;
@@ -356,7 +455,7 @@ export class Engine {
         this.db.prepare("UPDATE transfers SET status='duplicate',hash=?,verification=?,size=?,duration=?,completed=?,destination=?,partial=NULL WHERE id=?")
           .run(digest,verification,progress.bytes,Date.now()-started,Date.now(),existing.destination,row.id);
         const state = this.states.get(camera.id);
-        if (state && this.inventories.has(camera.id)) state.checkAfterTransfer = true;
+        if (state && this.inventories.has(camera.id)) state.checkFilenames = true;
         return;
       }
       destinationError = true;
@@ -383,7 +482,7 @@ export class Engine {
         await unlink(partial);
         this.db.prepare("UPDATE transfers SET status='done',partial=NULL WHERE id=?").run(row.id);
         const state = this.states.get(camera.id);
-        if (state && this.inventories.has(camera.id)) state.checkAfterTransfer = true;
+        if (state && this.inventories.has(camera.id)) state.checkFilenames = true;
         this.preview({...row,destination:target},adapter,media,camera.serial);
         break;
       }

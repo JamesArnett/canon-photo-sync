@@ -84,10 +84,12 @@ async function main() {
     ];
     config().cameras.forEach((camera,i)=>checks.push(['Camera '+(i+1),async()=>{
       if (camera.destination) await paths.check(camera.destination);
+      if (db.prepare('SELECT 1 FROM camera_standby WHERE camera=? AND until>?').get(camera.id,Date.now())) return 'standby';
       if ((await adapter(camera).identify(AbortSignal.timeout(15000))).serial!==camera.serial) throw Error();
     }]));
     for(const [name,check] of checks) {
-      try { await check(); console.log(name,'OK'); } catch { console.log(name,'check failed'); process.exitCode=1; }
+      try { console.log(name,(await check())==='standby'?'connectivity check deferred during standby':'OK'); }
+      catch { console.log(name,'check failed'); process.exitCode=1; }
     }
     db.close();
     return;
@@ -95,15 +97,16 @@ async function main() {
   const push=new Push(db,keys,sender(bootstrap.pushSubject),()=>config().settings,id=>config().cameras.find(camera=>camera.id===id)?.notifications??{});
   const previews=new Previews(db,join(bootstrap.data,'previews'),()=>config().settings.thumbnailBytes);
   await previews.initialize();
+  const builtInCanon=factory===canonCCAPI;
   const engine=new Engine(db,paths,config,adapter,(kind,camera,message,eventId)=>{
     try { push.emit(kind,camera,message,undefined,eventId); } catch (error) {
       if (eventId) throw error;
       console.error('Could not record application event');
     }
   },(row,source,media,serial)=>previews.schedule(row,source,media,serial),
-  factory===canonCCAPI ? () => 1 : camera => camera.concurrency);
+  camera=>builtInCanon?1:camera.concurrency,camera=>previews.hasPending(camera),()=>builtInCanon);
   let ready=false;
-  const server=web({bootstrap,auth,db,engine,paths,push,previews,config,adapter,validateCamera,ready:()=>ready});
+  const server=web({bootstrap,auth,db,engine,paths,push,previews,config,adapter,validateCamera,builtInCanon,ready:()=>ready});
   // Bind before recovery so another listener cannot recover a running daemon's queue.
   server.listen(bootstrap.port,'127.0.0.1');
   await once(server,'listening');
