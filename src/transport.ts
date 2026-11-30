@@ -1,6 +1,6 @@
 import { lookup } from 'node:dns/promises';
-import { get as httpGet } from 'node:http';
-import { get as httpsGet } from 'node:https';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import type { IncomingMessage } from 'node:http';
 import ipaddr from 'ipaddr.js';
 import { CameraBusy, CameraProtocolError } from './camera.js';
@@ -12,6 +12,7 @@ export class CameraUnavailable extends Error {}
 export class CameraHttpError extends CameraProtocolError {
   constructor(readonly status:number) { super('Camera returned HTTP '+status); }
 }
+export const autoPowerOffPath='/ccapi/ver100/functions/autopoweroff';
 type Credential = {ca?:string;authorization?:string;digest?:{username:string;password:string}};
 export class CameraTransport {
   private readonly networks;
@@ -35,42 +36,53 @@ export class CameraTransport {
     }
     return addresses[0];
   }
-  async get(path: string, signal: AbortSignal): Promise<IncomingMessage> {
+  get(path: string, signal: AbortSignal): Promise<IncomingMessage> {
+    return this.send(path,signal);
+  }
+  async standby(signal:AbortSignal) {
+    if (this.base.protocol!=='https:') throw new CameraProtocolError('Camera standby requires HTTPS');
+    const response=await this.send(autoPowerOffPath,signal,'PUT',JSON.stringify({value:'immediately'}));
+    response.destroy();
+  }
+  private async send(path:string,signal:AbortSignal,method:'GET'|'PUT'='GET',body?:string) {
     const url = new URL(path, this.base);
     if (url.origin !== this.base.origin || url.username || url.password || url.hash) throw new CameraProtocolError('Invalid camera link');
     const pinned = await this.approve();
     signal.throwIfAborted();
-    let response = await this.request(url,pinned,signal);
+    let response = await this.request(url,pinned,signal,method,body);
     if (response.statusCode===401 && this.digest) {
       const challenge=response.headers['www-authenticate'];
       response.destroy();
       this.digest.accept(challenge);
-      response=await this.request(url,pinned,signal);
+      response=await this.request(url,pinned,signal,method,body);
     }
     const status=response.statusCode??0;
-    if (status!==200 || (response.headers['content-encoding'] && response.headers['content-encoding']!=='identity')) {
+    const accepted=status===200 || (method==='PUT' && status===202);
+    if (!accepted || (response.headers['content-encoding'] && response.headers['content-encoding']!=='identity')) {
       response.destroy();
       if (status===503) throw new CameraBusy('Camera is temporarily busy');
       if (status===401) throw new CameraProtocolError('Camera authentication failed. Check the HTTPS Digest profile.');
-      if (status===200) throw new CameraProtocolError('Unexpected camera response encoding');
+      if (accepted) throw new CameraProtocolError('Unexpected camera response encoding');
       throw new CameraHttpError(status);
     }
     return response;
   }
-  private request(url:URL,pinned:Awaited<ReturnType<CameraTransport['approve']>>,signal:AbortSignal) {
+  private request(url:URL,pinned:Awaited<ReturnType<CameraTransport['approve']>>,signal:AbortSignal,method:'GET'|'PUT',body?:string) {
     return new Promise<IncomingMessage>((resolve, reject) => {
-      const get = url.protocol === 'https:' ? httpsGet : httpGet;
-      const authorization=this.digest?.authorization(url) ?? this.secret?.authorization;
-      const request = get(url, {
-        agent: false, signal, ca: this.secret?.ca, family: pinned.family,
+      const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+      const authorization=this.digest?.authorization(url,method) ?? this.secret?.authorization;
+      const request = send(url, {
+        method, agent: false, signal, ca: this.secret?.ca, family: pinned.family,
         lookup: (_host, _options, callback) => callback(null, pinned.address, pinned.family),
-        headers: { 'Accept-Encoding': 'identity', ...(authorization ? {Authorization:authorization} : {}) }
+        headers: { 'Accept-Encoding': 'identity', ...(authorization ? {Authorization:authorization} : {}),
+          ...(body ? {'Content-Type':'application/json','Content-Length':Buffer.byteLength(body)} : {}) }
       }, resolve);
       request.setTimeout(15000, () => request.destroy(new CameraUnavailable('Camera request timed out')));
       request.on('error', error => {
         const code = (error as NodeJS.ErrnoException).code ?? '';
         reject(/CERT|TLS|SSL|SELF_SIGNED/.test(code) ? new CameraProtocolError('Camera certificate validation failed') : new CameraUnavailable('Camera connection unavailable'));
       });
+      request.end(body);
     });
   }
   async json(path: string, signal: AbortSignal): Promise<unknown> {

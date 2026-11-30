@@ -44,6 +44,7 @@ export function openStore(path: string): Database {
     CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, camera TEXT NOT NULL UNIQUE, started INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS batch_members (batch TEXT NOT NULL, transfer TEXT NOT NULL, PRIMARY KEY(batch,transfer));
     CREATE TABLE IF NOT EXISTS camera_sync (camera TEXT PRIMARY KEY, completed INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS camera_standby (camera TEXT PRIMARY KEY, until INTEGER NOT NULL, acknowledged INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS camera_history ON transfers(camera,created DESC);
     CREATE INDEX IF NOT EXISTS content ON transfers(camera,hash,status);
     CREATE TABLE IF NOT EXISTS events (

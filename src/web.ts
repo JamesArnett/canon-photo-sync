@@ -18,7 +18,7 @@ import type { Previews } from './previews.js';
 type Context = {
   bootstrap:Bootstrap;auth:Auth;db:Database;engine:Engine;paths:ImportPaths;push:Push;previews:Previews;
   config:()=>{settings:Settings;cameras:CameraConfig[]};adapter:(camera:CameraConfig)=>CameraAdapter;
-  validateCamera:(camera:CameraConfig)=>Promise<void>;ready?:()=>boolean;
+  validateCamera:(camera:CameraConfig)=>Promise<void>;builtInCanon?:boolean;ready?:()=>boolean;
 };
 const files = new Map(Object.entries({'/':'index.html','/styles.css':'styles.css','/app.js':'app.js','/sw.js':'sw.js','/manifest.webmanifest':'manifest.webmanifest','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'}));
 const mime:Record<string,string> = {html:'text/html; charset=utf-8',css:'text/css; charset=utf-8',js:'text/javascript; charset=utf-8',webmanifest:'application/manifest+json',png:'image/png'};
@@ -115,14 +115,15 @@ export function web(ctx:Context) {
         const free=await paths.free(settings.destination).catch(()=>null);
         const uptime=Date.now()-start;
         return json(res,200,{running:true,uptime,runtime:process.version,version:'0.1.0',rss:process.memoryUsage.rss(),free,counts,cameraCounts,recent,paused:settings.paused,
-          cameras:cameras.map(({id,name,address,enabled,paused})=>({id,name,address,enabled,paused,...engine.states.get(id),status:!enabled?'disabled':paused||settings.paused?'paused':[...engine.active.values()].some(t=>t.camera===id)?'synchronizing':engine.states.get(id)?.status??'disconnected'})),
+          cameras:cameras.map(({id,name,address,enabled,paused})=>({id,name,address,enabled,paused,canStandby:!!ctx.builtInCanon&&new URL(address).protocol==='https:',...engine.states.get(id),status:!enabled?'disabled':paused||settings.paused?'paused':[...engine.active.values()].some(t=>t.camera===id)?'synchronizing':engine.states.get(id)?.status??'disconnected'})),
           active:[...engine.active.values()].map(item=>{
             const elapsed=Math.max(1,(Date.now()-item.started)/1000);
             const speed=item.bytes/elapsed;
             return {...item,elapsed,speed,remaining:item.size&&speed?Math.max(0,(item.size-item.bytes)/speed):null};
           })});
       }
-      if (method==='GET' && path==='/api/settings') return json(res,200,{settings,events,bootstrap:{origin:bootstrap.origin,issuer:bootstrap.oidc.issuer},vapid:push.keys.publicKey,system:{database:'open',oidc:'authenticated',pushDevices:push.devices(session.subject).length}});
+      if (method==='GET' && path==='/api/settings') return json(res,200,{settings,events,bootstrap:{origin:bootstrap.origin,issuer:bootstrap.oidc.issuer},vapid:push.keys.publicKey,
+        system:{database:'open',oidc:'authenticated',pushDevices:push.devices(session.subject).length,builtInCanon:ctx.builtInCanon??false}});
       if (method==='PUT' && path==='/api/settings') {
         const next=settingsSchema.parse(await body(req));
         await paths.check(next.destination);
@@ -132,7 +133,7 @@ export function web(ctx:Context) {
         return json(res,200,next);
       }
       if (method==='GET' && path==='/api/cameras') return json(res,200,cameras);
-      const cameraRoute=/^\/api\/cameras(?:\/([0-9a-f-]{36}))?(?:\/(test|estimate))?$/.exec(path);
+      const cameraRoute=/^\/api\/cameras(?:\/([0-9a-f-]{36}))?(?:\/(test|estimate|standby))?$/.exec(path);
       if (cameraRoute) {
         const [,id,action]=cameraRoute;
         const existing=cameras.find(camera=>camera.id===id);
@@ -140,6 +141,9 @@ export function web(ctx:Context) {
         if ((method==='POST'&&!id&&!action)||(method==='PUT'&&existing&&!action)) {
           if (!existing&&cameras.length>=32) throw new HttpError(400,'Camera limit reached');
           const config=cameraSchema.parse(await body(req));
+          if (config.sleepAfterSync && (!ctx.builtInCanon || new URL(config.address).protocol!=='https:')) {
+            throw new HttpError(400,'Sleep after sync requires the built-in Canon adapter over HTTPS');
+          }
           if (existing && config.serial!==existing.serial) throw new HttpError(400,'Register a replacement camera separately');
           if (cameras.some(c=>c.id!==id&&c.serial===config.serial)) throw new HttpError(409,'Camera serial already configured');
           const known=db.prepare('SELECT id FROM registry WHERE serial=?').get(config.serial) as {id:string}|undefined;
@@ -167,23 +171,32 @@ export function web(ctx:Context) {
           return json(res,200,{ok:true});
         }
         if (method==='POST'&&existing&&action) {
-          const adapter=ctx.adapter(existing);
-          const identity=await adapter.identify(AbortSignal.timeout(15000));
-          const matches=identity.serial===existing.serial;
-          if (action==='test') return json(res,200,{identity,matches});
-          if (!matches) throw new HttpError(409,'Camera serial does not match');
-          const signal=AbortSignal.timeout(25000);
-          const result={files:0,bytes:0,unknown:0};
-          for await (const media of adapter.list(signal)) {
-            signal.throwIfAborted();
-            const kind=media.name.split('.').at(-1)?.toLowerCase();
-            if (!(existing.media??settings.media).some(type=>type===kind) ||
-              (existing.mode==='new'&&!(Date.parse(media.captured??media.modified??'')>=existing.created))) continue;
-            result.files++;
-            if (Number.isSafeInteger(media.size) && media.size!>=0) result.bytes+=media.size!;
-            else result.unknown++;
+          if (action==='standby') {
+            if (!ctx.builtInCanon || new URL(existing.address).protocol!=='https:') throw new HttpError(400,'Camera standby requires the built-in Canon adapter over HTTPS');
+            if (!engine.requestStandby(existing)) throw new HttpError(409,'Standby requires a connected camera with no unfinished or failed transfers');
+            return json(res,202,{ok:true});
           }
-          return json(res,200,result);
+          const endDiagnostic=engine.beginCameraDiagnostic(existing.id);
+          if (!endDiagnostic) throw new HttpError(409,'Camera checks are paused for standby');
+          try {
+            const adapter=ctx.adapter(existing);
+            const identity=await adapter.identify(AbortSignal.timeout(15000));
+            const matches=identity.serial===existing.serial;
+            if (action==='test') return json(res,200,{identity,matches});
+            if (!matches) throw new HttpError(409,'Camera serial does not match');
+            const signal=AbortSignal.timeout(25000);
+            const result={files:0,bytes:0,unknown:0};
+            for await (const media of adapter.list(signal)) {
+              signal.throwIfAborted();
+              const kind=media.name.split('.').at(-1)?.toLowerCase();
+              if (!(existing.media??settings.media).some(type=>type===kind) ||
+                (existing.mode==='new'&&!(Date.parse(media.captured??media.modified??'')>=existing.created))) continue;
+              result.files++;
+              if (Number.isSafeInteger(media.size) && media.size!>=0) result.bytes+=media.size!;
+              else result.unknown++;
+            }
+            return json(res,200,result);
+          } finally { endDiagnostic(); }
         }
       }
       if (path==='/api/directories'&&method==='GET') return json(res,200,await paths.browse(url.searchParams.get('path')??undefined));
@@ -199,9 +212,7 @@ export function web(ctx:Context) {
       }
       if (path==='/api/retry'&&method==='POST') {
         const input=z.object({id:z.uuid().optional()}).parse(await body(req));
-        const sql="UPDATE transfers SET status='queued',attempts=0,retry=0,error=NULL WHERE status='failed' AND camera IN (SELECT id FROM cameras)";
-        if (input.id) db.prepare(sql+' AND id=?').run(input.id); else db.prepare(sql).run();
-        engine.wake();
+        engine.retryFailed(input.id);
         return json(res,202,{ok:true});
       }
       if (path==='/api/reimport'&&method==='POST') {

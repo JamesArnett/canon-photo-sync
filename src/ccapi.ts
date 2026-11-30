@@ -1,14 +1,14 @@
 import type { CameraAdapter, CardInventory, Identity, Media } from './camera.js';
 import type { CameraConfig } from './config.js';
 import { CameraBusy, CameraProtocolError } from './camera.js';
-import { CameraHttpError, CameraUnavailable, type CameraTransport } from './transport.js';
+import { autoPowerOffPath, CameraHttpError, CameraUnavailable, type CameraTransport } from './transport.js';
 
 // Canon CCAPI 1.4.0 reference, revision 1.6, §§4.3, 4.4, 4.7 and 6.3.17.
 export type CCAPIFactory = (camera: Readonly<CameraConfig>, transport: CameraTransport) => CameraAdapter;
 const contents='/ccapi/ver120/contents';
 const mediaType=/\.(?:jpe?g|cr3|hif|heif|heic|mp4|mov)$/i;
 const movieType=/\.(?:mp4|mov)$/i;
-type Api = Pick<CameraTransport,'base'|'json'|'get'>;
+type Api = Pick<CameraTransport,'base'|'json'|'get'|'standby'>;
 type Details={size:number;modified?:string};
 
 function object(value:unknown): Record<string,unknown> {
@@ -173,6 +173,13 @@ export class CanonR6MarkII implements CameraAdapter {
       throw new CameraProtocolError('Unexpected Canon CCAPI original response');
     }
     return response;
+  }
+  async standby(signal:AbortSignal) {
+    await this.identify(signal);
+    await this.verify(signal);
+    const {ability}=object(await this.api.json(autoPowerOffPath,signal));
+    if(!Array.isArray(ability) || !ability.includes('immediately')) throw new CameraProtocolError('Camera does not support immediate standby');
+    await this.api.standby(signal);
   }
   async thumbnail(media:Media,signal:AbortSignal) {
     await this.verify(signal);

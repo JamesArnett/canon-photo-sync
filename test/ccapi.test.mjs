@@ -8,7 +8,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CanonR6MarkII } from '../dist/ccapi.js';
-import { CameraTransport } from '../dist/transport.js';
+import { autoPowerOffPath, CameraTransport } from '../dist/transport.js';
 import { CameraBusy } from '../dist/camera.js';
 import { CameraDigest } from '../dist/digest.js';
 import { cameraSchema } from '../dist/config.js';
@@ -176,7 +176,7 @@ test('Canon resolves local file timestamps using the configured time zone and sk
   scenario.modified=cases[1][0];
   assert.equal((await gather(new CanonR6MarkII({serial},transport)))[0].modified,undefined);
 });
-test('Canon Digest handles a real HTTPS challenge and signs the exact GET request target',async t=>{
+test('Canon Digest signs GET and standby PUT over verified HTTPS',async t=>{
   const folder=await mkdtemp(join(tmpdir(),'canon-digest-'));
   t.after(()=>rm(folder,{recursive:true,force:true}));
   const key=join(folder,'key.pem'),cert=join(folder,'cert.pem');
@@ -189,13 +189,24 @@ test('Canon Digest handles a real HTTPS challenge and signs the exact GET reques
   const challenge='Digest realm="CameraControlApi", nonce="nonce", opaque="fixture", algorithm=MD5, qop="auth"';
   const md5=value=>createHash('md5').update(value).digest('hex');
   let verified=0;
-  const server=httpsServer({key:await readFile(key),cert:pem},(req,res)=>{
+  let standbyChecks=false;
+  let supported=true;
+  const standbyWrites=[];
+  const server=httpsServer({key:await readFile(key),cert:pem},async(req,res)=>{
     if(!req.headers.authorization) return res.writeHead(401,{'WWW-Authenticate':challenge}).end();
     const fields=Object.fromEntries(Array.from(req.headers.authorization.matchAll(/(\w+)=(?:"([^"]*)"|([^, ]+))/g),
       ([,name,quoted,plain])=>[name,quoted??plain]));
-    const expected=md5([md5('fixture:CameraControlApi:synthetic password'),'nonce',fields.nc,fields.cnonce,'auth',md5('GET:'+req.url)].join(':'));
+    const expected=md5([md5('fixture:CameraControlApi:synthetic password'),'nonce',fields.nc,fields.cnonce,'auth',md5(req.method+':'+req.url)].join(':'));
     if(fields.uri!==req.url || fields.response!==expected || fields.opaque!=='fixture') return res.writeHead(403).end();
     verified++;
+    if(req.method==='PUT') {
+      const chunks=[];
+      for await (const chunk of req) chunks.push(chunk);
+      standbyWrites.push([req.url,JSON.parse(Buffer.concat(chunks).toString())]);
+      return res.writeHead(202).end('{}');
+    }
+    if(standbyChecks && req.url===identityPath) return sendJson(res,{serialnumber:serial,productname:'Canon EOS R6m2'});
+    if(req.url===autoPowerOffPath) return sendJson(res,{ability:supported?['300','immediately']:['300']});
     return sendJson(res,{ok:true});
   });
   const origin=(await listen(server)).replace('http:','https:');
@@ -204,6 +215,15 @@ test('Canon Digest handles a real HTTPS challenge and signs the exact GET reques
   assert.deepEqual(await transport.json(file+'?kind=info',signal()),{ok:true});
   assert.deepEqual(await transport.json(identityPath,signal()),{ok:true});
   assert.equal(verified,2);
+  standbyChecks=true;
+  const adapter=new CanonR6MarkII({serial},transport);
+  await assert.rejects(new CanonR6MarkII({serial:'other'},transport).standby(signal()),/serial does not match/);
+  supported=false;
+  await assert.rejects(adapter.standby(signal()),/does not support/);
+  supported=true;
+  await adapter.standby(signal());
+  assert.deepEqual(standbyWrites,[[autoPowerOffPath,{value:'immediately'}]]);
+  await assert.rejects(localTransport(origin.replace('https:','http:')).standby(signal()),/requires HTTPS/);
   await assert.rejects(localTransport(origin,{digest:credentials}).json(identityPath,signal()),/certificate validation/);
   assert.throws(()=>localTransport(origin.replace('https:','http:'),{digest:credentials}),/credentials require HTTPS/);
   assert.throws(()=>new CameraDigest('fixture','synthetic').accept(challenge.replace('CameraControlApi','OtherRealm')),/Unsupported/);

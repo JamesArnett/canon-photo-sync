@@ -10,12 +10,12 @@ const views = ['dashboard','cameras','activity','settings'];
 const formats = ['jpg','jpeg','cr3','hif','heif','heic','mp4','mov'];
 const layouts = ['flat','date','camera','camera-date'];
 const eventNames = {
-  completed:'Synchronization completed',completedErrors:'Synchronization completed with errors',transferFailed:'Transfer failed after retries',
+  completed:'Synchronization completed',completedErrors:'Synchronization completed with errors',standbyRequested:'Camera standby requested',transferFailed:'Transfer failed after retries',
   connected:'Camera connected',disconnected:'Camera disconnected',interrupted:'Camera interrupted during synchronization',
   stalled:'Synchronization stalled',lowBattery:'Low camera battery',cameraSpace:'Camera storage nearly full',nasSpace:'NAS storage nearly full',
   destination:'Destination unavailable',cameraError:'Camera connectivity or authentication error',applicationError:'Application error'
 };
-const defaultPush = new Set(['completed','completedErrors','transferFailed','interrupted','stalled','nasSpace','destination','cameraError','applicationError']);
+const defaultPush = new Set(['completed','completedErrors','standbyRequested','transferFailed','interrupted','stalled','nasSpace','destination','cameraError','applicationError']);
 const element = (tag, content, className) => {
   const node = document.createElement(tag);
   if (content !== undefined) node.textContent = content;
@@ -30,6 +30,18 @@ const bytes = value => {
   return new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(value/1024**i)+' '+['B','KiB','MiB','GiB','TiB'][i];
 };
 const seconds = value => value == null ? '—' : new Intl.NumberFormat(undefined,{maximumFractionDigits:0}).format(value)+' s';
+function formatUptime(milliseconds) {
+  const day=86_400;
+  const units=[['y',365*day],['mo',30*day],['d',day],['h',3600],['m',60],['s',1]];
+  let remaining=Math.floor(milliseconds/1000);
+  const parts=[];
+  for(const [label,length] of units) {
+    const amount=Math.floor(remaining/length);
+    if(amount) parts.push(amount+label);
+    remaining%=length;
+  }
+  return parts.join(' ')||'0s';
+}
 const announce = text => {
   notice.textContent=text;
   clearTimeout(noticeTimer);
@@ -131,7 +143,7 @@ async function dashboard(epoch) {
       if(!ids.has(id)){card.tile.remove();cameraCards.delete(id);}
     }
     pauseAll.textContent=status.paused?'Resume all':'Pause all';
-    metrics.replaceChildren(statusPanel('Service uptime',seconds(status.uptime/1000)),statusPanel('Connected cameras',status.cameras.filter(row=>['connected','synchronizing','busy'].includes(row.status)).length),
+    metrics.replaceChildren(statusPanel('Service uptime',formatUptime(status.uptime)),statusPanel('Connected cameras',status.cameras.filter(row=>['connected','synchronizing','busy'].includes(row.status)).length),
       statusPanel('Pending',count('queued')),statusPanel('Active',status.active.length),statusPanel('Failed or needs review',count('failed')+count('review')),
       statusPanel('Imported files',done?.count??0),statusPanel('Imported data',bytes(done?.bytes??0)),statusPanel('Destination free',bytes(status.free)));
     lastImport.textContent='Last completed import '+time(done?.last);
@@ -146,14 +158,22 @@ async function dashboard(epoch) {
           const {id,created,...config}=row;
           await api('/api/cameras/'+id,'PUT',{...config,paused:!config.paused});await renderView();
         });
-        const tile=entry(camera.name,details,commands(command('Sync camera','/api/sync','POST',{camera:camera.id}),pause));
-        card={tile,details,pause};
+        const standby=button('Sleep camera now',async()=>{
+          if(!window.confirm('Put this camera in standby after its final card check?'))return;
+          await api('/api/cameras/'+camera.id+'/standby','POST',{});
+          announce('Standby queued. Photo Sync will check the cards first.');
+          await refresh?.();
+        });
+        const tile=entry(camera.name,details,commands(command('Sync camera','/api/sync','POST',{camera:camera.id}),pause,standby));
+        card={tile,details,pause,standby};
         cameraCards.set(camera.id,card);
         cameraGrid.append(tile);
       }
       card.tile.firstElementChild.textContent=camera.name;
       card.pause.textContent=camera.paused?'Resume camera':'Pause camera';
       const counts=state=>status.cameraCounts.find(row=>row.camera===camera.id&&row.status===state)?.count??0;
+      card.standby.hidden=!camera.canStandby||camera.status!=='connected'||!!camera.standbyPending||
+        counts('queued')+counts('failed')+counts('review')>0;
       card.details.replaceChildren(...[
         element('p',scanning.has(camera.id)?'Scanning cards':camera.status,'pill'),
         element('p',(camera.identity?.model??'Model pending')+' · '+camera.address,'muted'),
@@ -162,6 +182,8 @@ async function dashboard(epoch) {
         camera.identity?.battery!=null&&element('p','Battery '+camera.identity.battery+'%'),
         camera.identity?.free!=null&&element('p','Camera storage '+bytes(camera.identity.free)),
         camera.estimate&&element('p','Latest discovery · '+camera.estimate.files+' files · '+bytes(camera.estimate.bytes)+(camera.estimate.unknown?' + unknown sizes':'')),
+        camera.standbyPending&&element('p','Standby will follow the final card check.','muted'),
+        camera.standbyUntil&&element('p','Camera checks paused until '+time(camera.standbyUntil),'muted'),
         camera.error&&element('p',camera.error,'danger')].filter(Boolean));
     }
     const previews=add(element('div',undefined,'grid'),...status.recent.map(item=>{
@@ -220,7 +242,7 @@ async function browse(input) {
   await open();dialog.showModal();
 }
 async function camerasView(epoch) {
-  const cameras=await api('/api/cameras');
+  const [cameras,{system:{builtInCanon}}]=await Promise.all([api('/api/cameras'),api('/api/settings')]);
   if(epoch!==generation)return;
   function cameraEditor(camera={}) {
     const cardRecording=field('Canon card recording','cardRecording',camera.cardRecording??'all','select',[
@@ -240,14 +262,20 @@ async function camerasView(epoch) {
       directoryField('Import directory override',camera.destination),field('Directory organization','layout',camera.layout??'','select',[['','Use default'],...layouts]),
       field('Media extensions override, comma separated','media',camera.media?.join(',')),field('Poll seconds override','poll',camera.poll,'number'),
       add(element('div'),cardRecording,recordingHint),
-      field('Concurrent transfers (custom adapter only)','concurrency',camera.concurrency??1,'number'),field('Priority (0–10)','priority',camera.priority??5,'number'),
+      builtInCanon ? element('p','The Canon adapter downloads one file at a time.','muted') :
+        field('Concurrent transfers','concurrency',camera.concurrency??1,'number'),
+      field('Priority (0–10)','priority',camera.priority??5,'number'),
       field('First import','mode',camera.mode??'all','select',[['all','Import all existing media'],['new','Newer than setup (camera file time)']]),
       add(element('div'),timeZone,timeZoneHint),
+      builtInCanon&&add(element('div'),field('Sleep after sync','sleepAfterSync',camera.sleepAfterSync,'checkbox'),
+        element('small','Uses HTTPS. After a successful import and final card check, sends standby and pauses camera checks for 10 minutes.')),
       field('Enabled','enabled',camera.enabled??true,'checkbox'),field('Paused','paused',camera.paused,'checkbox'),eventFields(camera.notifications??{},true)
     ];
     const form=editor(camera.id?'Camera settings':'Add a camera',fields,async(_,data)=>{
-      const config={...values(data,['name','address','serial','mode','cardRecording']),concurrency:Number(data.get('concurrency')),
-        priority:Number(data.get('priority')),enabled:data.has('enabled'),paused:data.has('paused'),notifications:eventValues(data,true)};
+      const config={...values(data,['name','address','serial','mode','cardRecording']),
+        concurrency:builtInCanon?(camera.concurrency??1):Number(data.get('concurrency')),
+        priority:Number(data.get('priority')),enabled:data.has('enabled'),paused:data.has('paused'),
+        sleepAfterSync:builtInCanon&&data.has('sleepAfterSync'),notifications:eventValues(data,true)};
       for(const key of ['destination','layout','secretRef'])if(data.get(key))config[key]=data.get(key);
       const zone=String(data.get('timeZone')??'').trim();
       if(zone)config.timeZone=zone;
@@ -350,7 +378,7 @@ async function settingsView(epoch) {
   const [{settings,bootstrap,vapid,system},status]=await Promise.all([api('/api/settings'),api('/api/status')]);
   const devices=await notificationDevices(vapid);
   if(epoch!==generation)return;
-  const numbers={concurrency:'Global concurrency',poll:'Default poll interval (seconds)',retries:'Retries per transfer',minimumBytes:'Free-space reserve (bytes)',
+  const numbers={concurrency:'Concurrent transfers across cameras',poll:'Default poll interval (seconds)',retries:'Retries per transfer',minimumBytes:'Free-space reserve (bytes)',
     thumbnailBytes:'Thumbnail cache (bytes)',batchSeconds:'Batch quiet period (seconds)',eventDays:'Event retention (days)',
     batteryThreshold:'Camera battery alert (%)',cameraMinimumBytes:'Camera free-space alert (bytes)'};
   const general=editor('General settings',[directoryField('Default import directory',settings.destination),
@@ -366,7 +394,7 @@ async function settingsView(epoch) {
   });
   main.replaceChildren(element('h1','Settings'),general,devices,section('System',
     element('p','Canon Photo Sync '+status.version+' · Node '+status.runtime+' · Memory '+bytes(status.rss)),
-    element('p','Uptime '+seconds(status.uptime/1000)+' · Destination free '+bytes(status.free)),
+    element('p','Uptime '+formatUptime(status.uptime)+' · Destination free '+bytes(status.free)),
     element('p','OIDC issuer '+bootstrap.issuer+' · '+system.oidc),element('p','Database '+system.database+' · Push devices '+system.pushDevices),element('p','Infrastructure settings are loaded at daemon startup.')));
 }
 function clearProtected(message) {
